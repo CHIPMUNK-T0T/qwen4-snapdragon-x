@@ -1,0 +1,8 @@
+== OPLOWER=0
+pass 141: final residual differs from token 509
+RESULT 0 outputs watched, 1 of 141 passes differ (3.42 s per pass)
+== OPLOWER=1
+pass 18: final residual differs from token 169
+RESULT 0 outputs watched, 1 of 71 passes differ (3.42 s per pass)
+
+[exited with code 0]

@@ -1,0 +1,4 @@
+<|im_start|>user
+日本の四季の特徴を、それぞれの季節の行事や食べ物を交えて説明してください。<|im_end|>
+<|im_start|>assistant
+<think></think>

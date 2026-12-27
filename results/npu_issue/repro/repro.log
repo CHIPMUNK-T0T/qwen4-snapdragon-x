@@ -1,0 +1,34 @@
+== repro NHVX=4
+ggml_opencl: selected platform: 'QUALCOMM Snapdragon(TM)'
+
+ggml_opencl: device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+ggml_opencl: default device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+pass 18 op 9 expert 14 token 5: columns 448..511 differ, error if shifted by 64 columns: up 0.0034, gate 1.0866
+pass 18 op 9 expert 14 token 64: columns 448..511 differ, error if shifted by 64 columns: up 0.0031, gate 1.0648
+pass 113 op 19 expert 138 token 77: columns 448..511 differ, error if shifted by 64 columns: up 0.6954, gate 0.0022
+pass 119 op 6 expert 77 token 85: columns 448..511 differ, error if shifted by 64 columns: up 0.9009, gate 0.0034
+pass 137 op 12 expert 54 token 75: columns 448..511 differ, error if shifted by 64 columns: up 0.0032, gate 0.4051
+pass 276 op 15 expert 190 token 11: columns 448..511 differ, error if shifted by 64 columns: up 0.0029, gate 0.6707
+pass 276 op 15 expert 190 token 15: columns 448..511 differ, error if shifted by 64 columns: up 0.0026, gate 0.7179
+5 of 6792 results differ
+== repro NHVX=3
+ggml_opencl: selected platform: 'QUALCOMM Snapdragon(TM)'
+
+ggml_opencl: device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+ggml_opencl: default device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+0 of 5880 results differ
+== repro without MM_SELECT
+ggml_opencl: selected platform: 'QUALCOMM Snapdragon(TM)'
+
+ggml_opencl: device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+ggml_opencl: default device: 'Qualcomm(R) Adreno(TM) X1-85 GPU (OpenCL 3.0 Qualcomm(R) Adreno(TM) X1-85 GPU)'
+ggml-hex: Loading driver C:\Windows\System32\DriverStore\FileRepository\qcnspmcdm8380.inf_arm64_c809f269422b44fd\libcdsprpc.dll
+ggml-hex: Hexagon backend (experimental) : allocating new registry : ndev 1
+ggml-hex: Hexagon Arch version v73, DMA64 disabled
+ggml-hex: device 0: HTP0 (phys=0, virt=0, domain=cdsp:3)
+ggml-hex: HTP0 allocating new session : domain 3 phys-idx 0 virt-idx 0
+ggml-hex: HTP0 hwinfo: threads 6, hvx 4, hmx 1, vtcm 8 MB
+ggml-hex: HTP0 new session : session-id 0 domain-id 3 uri file:///third_party\geniex-v0.14.0\sdk\sdk-windows-arm64\lib\llama_cpp\libggml-htp-v73.so?htp_iface_skel_handle_invoke&_modver=1.
+ggml-hex: HTP0 op batching: n-bufs 64 n-tensors 8206 n-ops 2048 vmem 3137380352
+ggml-hex: HTP0 power mode: burst
+0 of 8184 results differ

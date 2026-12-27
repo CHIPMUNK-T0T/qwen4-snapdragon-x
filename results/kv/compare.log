@@ -1,0 +1,15 @@
+== ja from 1500
+16bit       NLL 2.1263  [400 tokens]
+16bit+1e-6  NLL 2.1317 (diff +0.0053 se 0.0203) | KLD vs 16bit mean 0.0374 se 0.0048 median 0.0094 | top1 94.0%  [400 tokens]
+8bit        NLL 2.0968 (diff -0.0296 se 0.0183) | KLD vs 16bit mean 0.0365 se 0.0041 median 0.0128 | top1 92.2%  [400 tokens]
+4bit        NLL 2.1417 (diff +0.0154 se 0.0193) | KLD vs 16bit mean 0.0468 se 0.0056 median 0.0149 | top1 93.5%  [400 tokens]
+== en1 from 2048
+16bit       NLL 0.7060  [400 tokens]
+16bit+1e-6  NLL 0.7067 (diff +0.0007 se 0.0085) | KLD vs 16bit mean 0.0098 se 0.0014 median 0.0005 | top1 97.2%  [400 tokens]
+8bit        NLL 0.7140 (diff +0.0080 se 0.0111) | KLD vs 16bit mean 0.0150 se 0.0022 median 0.0006 | top1 96.0%  [400 tokens]
+4bit        NLL 0.7101 (diff +0.0041 se 0.0128) | KLD vs 16bit mean 0.0191 se 0.0031 median 0.0012 | top1 97.2%  [400 tokens]
+== en2 from 4000
+16bit       NLL 0.5307  [400 tokens]
+16bit+1e-6  NLL 0.5164 (diff -0.0143 se 0.0072) | KLD vs 16bit mean 0.0062 se 0.0011 median 0.0003 | top1 98.8%  [400 tokens]
+8bit        NLL 0.5323 (diff +0.0016 se 0.0100) | KLD vs 16bit mean 0.0105 se 0.0015 median 0.0005 | top1 97.8%  [400 tokens]
+4bit        NLL 0.5403 (diff +0.0096 se 0.0114) | KLD vs 16bit mean 0.0153 se 0.0020 median 0.0010 | top1 97.2%  [400 tokens]

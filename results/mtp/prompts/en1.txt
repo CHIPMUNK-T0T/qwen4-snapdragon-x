@@ -1,0 +1,4 @@
+<|im_start|>user
+Explain how vaccines train the immune system, for a curious high school student.<|im_end|>
+<|im_start|>assistant
+<think></think>

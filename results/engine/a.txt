@@ -1,0 +1,2 @@
+日本の四季について短く説明します。春には桜が咲き、多くの人が花見を楽しみます。<|endoftext|>def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)
+The quick brown fox jumps over

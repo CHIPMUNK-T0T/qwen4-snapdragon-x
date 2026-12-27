@@ -1,0 +1,12 @@
+start: PC free 42.5 GB (47.2 GB can be allocated), private 0.0 GB
+NPU ready in 29.0 s
+NPU loaded: PC free 22.0 GB (26.7 GB can be allocated), private 0.2 GB
+model loaded: PC free 21.0 GB (25.7 GB can be allocated), private 1.2 GB
+depth 65536: CPU state 0.78 GB
+  NPU: 2048 tokens in 19.17 s = to NPU 0.47 + from NPU 0.043 + setup 0.72 + compute 17.94 (114.1 tok/s), work memory 3.02 GB 
+  each 512: 4.84 4.16 4.17 4.10 s
+  CPU: reads 153.5 tok/s, generates 28.0 tok/s (35.7 ms)
+depth 65536: CPU state 0.75 GB
+  NPU: 2048 tokens in 18.80 s = to NPU 0.43 + from NPU 0.043 + setup 0.52 + compute 17.80 (115.1 tok/s), work memory 3.06 GB 
+  each 512: 4.76 4.18 4.11 4.08 s
+  CPU: reads 161.9 tok/s, generates 27.8 tok/s (36.0 ms)

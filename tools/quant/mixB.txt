@@ -1,0 +1,10 @@
+per_layer_token_embd=iq4_nl
+_exps\.weight=q4_K
+attn_qkv_gate=q4_K
+ssm_out=q4_K
+ssm_beta_alpha=bf16
+ple_conv1d=bf16
+ple_=q8_0
+_shexp\.weight=q4_K
+attn_(q|k|v|output)\.weight=q4_K
+hc_=q4_K

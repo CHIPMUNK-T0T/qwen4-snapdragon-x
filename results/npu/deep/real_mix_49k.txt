@@ -1,0 +1,16 @@
+preparing the NPU (about 28 s, --npu off to skip)
+start: PC free 42.8 GB (47.3 GB can be allocated), private 0.0 GB
+NPU ready in 29.6 s
+NPU loaded: PC free 22.1 GB (26.6 GB can be allocated), private 0.2 GB
+model loaded: PC free 21.1 GB (25.6 GB can be allocated), private 1.2 GB
+   291 s  the whole text                     all 290.7, to 0.00, setup 0.30, take 0.47 | each 512: 2.38 2.45 2.55 2.67 2.78 2.89 2.97 3.11 3.40 3.49 3.66 3.83
+   309 s  real, new text, hot                all 17.9, to 0.37, setup 0.47, take 0.03 | each 512: 4.45 3.97 4.02 4.02
+   326 s  real, same text, hot               all 17.3, to 0.32, setup 0.44, take 0.03 | each 512: 4.34 3.82 3.89 3.85
+   354 s  real                               all 17.9, to 0.39, setup 0.51, take 0.03 | each 512: 4.46 3.94 3.99 3.99
+   371 s  made up                            all 16.5, to 0.33, setup 0.45, take 0.04 | each 512: 4.20 3.68 3.64 3.56
+   388 s  real KV, made up keys              all 16.4, to 0.33, setup 0.45, take 0.02 | each 512: 4.18 3.68 3.64 3.56
+   405 s  made up KV, real keys              all 17.4, to 0.33, setup 0.45, take 0.02 | each 512: 4.37 3.89 3.88 3.85
+   423 s  real                               all 17.4, to 0.32, setup 0.46, take 0.03 | each 512: 4.32 3.88 3.92 3.91
+   439 s  made up                            all 16.5, to 0.32, setup 0.47, take 0.03 | each 512: 4.21 3.70 3.63 3.55
+   456 s  real KV, made up keys              all 16.5, to 0.32, setup 0.46, take 0.04 | each 512: 4.23 3.69 3.62 3.57
+   474 s  made up KV, real keys              all 17.4, to 0.33, setup 0.46, take 0.02 | each 512: 4.35 3.86 3.89 3.93

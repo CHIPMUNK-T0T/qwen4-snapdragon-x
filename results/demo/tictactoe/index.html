@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>○×ゲーム（3×3）</title>
+<style>
+  :root {
+    --bg: #1e1e2e;
+    --panel: #2a2a3e;
+    --line: #4a4a68;
+    --text: #e8e8f0;
+    --sub: #a8a8c0;
+    --o-color: #6ec6ff;
+    --x-color: #ff7b8a;
+    --win-color: #ffd76e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    background: radial-gradient(circle at 50% 20%, #2b2b45, var(--bg));
+    color: var(--text);
+    font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif;
+    padding: 24px;
+  }
+  h1 {
+    font-size: 1.6rem;
+    letter-spacing: 0.15em;
+    font-weight: 600;
+  }
+  .scores {
+    display: flex;
+    gap: 14px;
+    font-size: 0.95rem;
+  }
+  .scores span {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 6px 16px;
+  }
+  .scores b { font-size: 1.1rem; margin-left: 6px; }
+  .score-win b { color: var(--o-color); }
+  .score-lose b { color: var(--x-color); }
+  .score-draw b { color: var(--sub); }
+  #status {
+    font-size: 1.2rem;
+    font-weight: 600;
+    min-height: 1.6em;
+    text-align: center;
+  }
+  #status.win { color: var(--win-color); }
+  #status.lose { color: var(--x-color); }
+  #status.draw { color: var(--sub); }
+  #board {
+    display: grid;
+    grid-template-columns: repeat(3, 96px);
+    grid-template-rows: repeat(3, 96px);
+    gap: 8px;
+  }
+  .cell {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    font-size: 3rem;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--text);
+    cursor: pointer;
+    transition: background 0.15s, transform 0.1s, border-color 0.3s, box-shadow 0.3s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: inherit;
+  }
+  .cell:hover:not(:disabled) { background: #35354e; transform: scale(1.04); }
+  .cell:disabled { cursor: default; }
+  .cell.o { color: var(--o-color); }
+  .cell.x { color: var(--x-color); }
+  .cell.win-cell {
+    border-color: var(--win-color);
+    background: #3d3a2e;
+    box-shadow: 0 0 14px rgba(255, 215, 110, 0.45);
+  }
+  #reset {
+    margin-top: 4px;
+    padding: 10px 34px;
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text);
+    background: linear-gradient(180deg, #4a4a70, #3a3a58);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    cursor: pointer;
+    transition: filter 0.15s, transform 0.1s;
+    font-family: inherit;
+  }
+  #reset:hover { filter: brightness(1.15); transform: translateY(-1px); }
+  #reset:active { transform: translateY(0); }
+</style>
+</head>
+<body>
+  <h1>○×ゲーム</h1>
+
+  <div class="scores">
+    <span class="score-win">勝ち<b id="winCount">0</b></span>
+    <span class="score-lose">負け<b id="loseCount">0</b></span>
+    <span class="score-draw">引き分け<b id="drawCount">0</b></span>
+  </div>
+
+  <div id="status">あなたの番です（○）</div>
+
+  <div id="board"></div>
+
+  <button id="reset">もう一度</button>
+
+<script>
+"use strict";
+
+// ----- 定数 -----
+const HUMAN = "O";      // 人（○）先手
+const COMPUTER = "X";   // コンピューター（×）
+const LINES = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8], // 横
+  [0, 3, 6], [1, 4, 7], [2, 5, 8], // 縦
+  [0, 4, 8], [2, 4, 6]             // 斜め
+];
+
+let board, gameOver, thinking, thinkTimer;
+let wins = 0, loses = 0, draws = 0;
+
+const boardEl = document.getElementById("board");
+const statusEl = document.getElementById("status");
+const winEl = document.getElementById("winCount");
+const loseEl = document.getElementById("loseCount");
+const drawEl = document.getElementById("drawCount");
+const resetBtn = document.getElementById("reset");
+
+// ----- 盤面の生成 -----
+function createBoard() {
+  boardEl.innerHTML = "";
+  for (let i = 0; i < 9; i++) {
+    const btn = document.createElement("button");
+    btn.className = "cell";
+    btn.dataset.index = i;
+    btn.addEventListener("click", onCellClick);
+    boardEl.appendChild(btn);
+  }
+}
+
+// ----- 勝利判定 -----
+// 勝った場合はその3マスのインデックス配列、引き分けは null（勝敗なし）、進行中は undefined を返さない
+// winnerOf は { player, line } を返す。引き分けは player: null。
+function evaluate(bd) {
+  for (const line of LINES) {
+    const [a, b, c] = line;
+    if (bd[a] && bd[a] === bd[b] && bd[a] === bd[c]) {
+      return { player: bd[a], line };
+    }
+  }
+  if (bd.every(v => v)) return { player: null, line: null };
+  return null; // 進行中
+}
+
+// ----- ミニマックス（コンピューター＝×が最大化、人＝○が最小化）-----
+function minimax(bd, depth, isMaximizing, alpha, beta) {
+  const result = evaluate(bd);
+  if (result) {
+    if (result.player === COMPUTER) return 10 - depth; // コンピューターの勝ち（速い勝ちほど高評価）
+    if (result.player === HUMAN) return depth - 10;   // 人の勝ち
+    return 0; // 引き分け
+  }
+
+  if (isMaximizing) {
+    let best = -Infinity;
+    for (let i = 0; i < 9; i++) {
+      if (bd[i]) continue;
+      bd[i] = COMPUTER;
+      best = Math.max(best, minimax(bd, depth + 1, false, alpha, beta));
+      bd[i] = "";
+      alpha = Math.max(alpha, best);
+      if (beta <= alpha) break; // αβ枝刈り
+    }
+    return best;
+  } else {
+    let best = Infinity;
+    for (let i = 0; i < 9; i++) {
+      if (bd[i]) continue;
+      bd[i] = HUMAN;
+      best = Math.min(best, minimax(bd, depth + 1, true, alpha, beta));
+      bd[i] = "";
+      beta = Math.min(beta, best);
+      if (beta <= alpha) break; // αβ枝刈り
+    }
+    return best;
+  }
+}
+
+// コンピューターの最善手を選ぶ。同点の手が複数ある場合は中央・隅・端の順で選ぶ。
+function bestMove() {
+  let bestScore = -Infinity;
+  let candidates = [];
+  for (let i = 0; i < 9; i++) {
+    if (board[i]) continue;
+    board[i] = COMPUTER;
+    const score = minimax(board, 0, false, -Infinity, Infinity);
+    board[i] = "";
+    if (score > bestScore) {
+      bestScore = score;
+      candidates = [i];
+    } else if (score === bestScore) {
+      candidates.push(i);
+    }
+  }
+  // 同点なら「中央 > 隅 > 端」の優先順位（指数的に）
+  const priority = [4, 0, 2, 6, 8, 1, 3, 5, 7];
+  candidates.sort((a, b) => priority.indexOf(a) - priority.indexOf(b));
+  return candidates[0];
+}
+
+// ----- 描画 -----
+function render() {
+  const cells = boardEl.children;
+  for (let i = 0; i < 9; i++) {
+    const cell = cells[i];
+    cell.textContent = board[i] === HUMAN ? "○" : board[i] === COMPUTER ? "×" : "";
+    cell.classList.toggle("o", board[i] === HUMAN);
+    cell.classList.toggle("x", board[i] === COMPUTER);
+  }
+}
+
+function highlightLine(line) {
+  for (const i of line) {
+    boardEl.children[i].classList.add("win-cell");
+  }
+}
+
+function updateStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = cls || "";
+}
+
+function updateScores() {
+  winEl.textContent = wins;
+  loseEl.textContent = loses;
+  drawEl.textContent = draws;
+}
+
+// ----- ゲーム終了処理 -----
+function finish(result) {
+  gameOver = true;
+  thinking = false;
+  for (const cell of boardEl.children) cell.disabled = true;
+
+  if (result.player === HUMAN) {
+    wins++;
+    updateStatus("あなたの勝ちです！ 🎉", "win");
+    highlightLine(result.line);
+  } else if (result.player === COMPUTER) {
+    loses++;
+    updateStatus("コンピューターの勝ちです", "lose");
+    highlightLine(result.line);
+  } else {
+    draws++;
+    updateStatus("引き分けです", "draw");
+  }
+  updateScores();
+}
+
+// ----- 人 の手 -----
+function onCellClick(e) {
+  if (gameOver || thinking) return;
+  const i = Number(e.currentTarget.dataset.index);
+  if (board[i]) return;
+
+  board[i] = HUMAN;
+  render();
+
+  const result = evaluate(board);
+  if (result) { finish(result); return; }
+
+  // コンピューターの番（少し間を置いて「考え中」に見せる）
+  thinking = true;
+  updateStatus("コンピューターが考えています…");
+  thinkTimer = setTimeout(() => {
+    board[bestMove()] = COMPUTER;
+    render();
+    thinking = false;
+
+    const result2 = evaluate(board);
+    if (result2) { finish(result2); return; }
+    updateStatus("あなたの番です（○）");
+  }, 350);
+}
+
+// ----- 初期化・リセット -----
+function newGame() {
+  clearTimeout(thinkTimer);
+  board = Array(9).fill("");
+  gameOver = false;
+  thinking = false;
+  createBoard();
+  render();
+  updateStatus("あなたの番です（○）");
+}
+
+resetBtn.addEventListener("click", newGame);
+newGame();
+</script>
+</body>
+</html>

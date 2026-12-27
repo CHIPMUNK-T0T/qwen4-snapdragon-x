@@ -1,0 +1,131 @@
+BYTES DIFFER blk.20.hc_attn_up.weight
+BYTES DIFFER blk.1.hc_attn_up.weight
+BYTES DIFFER blk.10.hc_attn_up.weight
+BYTES DIFFER blk.21.hc_attn_up.weight
+BYTES DIFFER blk.22.hc_attn_up.weight
+BYTES DIFFER blk.33.hc_attn_up.weight
+BYTES DIFFER blk.34.hc_attn_up.weight
+BYTES DIFFER blk.11.hc_attn_up.weight
+BYTES DIFFER blk.12.hc_attn_up.weight
+BYTES DIFFER blk.13.hc_attn_down_inject.weight
+BYTES DIFFER blk.13.hc_attn_up.weight
+BYTES DIFFER blk.14.hc_attn_up.weight
+BYTES DIFFER blk.22.hc_attn_down_inject.weight
+BYTES DIFFER blk.23.hc_attn_down_inject.weight
+BYTES DIFFER blk.23.hc_attn_up.weight
+BYTES DIFFER blk.24.hc_attn_down_inject.weight
+BYTES DIFFER blk.24.hc_attn_up.weight
+BYTES DIFFER blk.25.hc_attn_down_inject.weight
+BYTES DIFFER blk.25.hc_attn_up.weight
+BYTES DIFFER blk.26.hc_attn_down_inject.weight
+BYTES DIFFER blk.26.hc_attn_up.weight
+BYTES DIFFER blk.35.hc_attn_up.weight
+BYTES DIFFER blk.36.hc_attn_down_inject.weight
+BYTES DIFFER blk.36.hc_attn_up.weight
+BYTES DIFFER blk.37.hc_attn_up.weight
+BYTES DIFFER blk.38.hc_attn_down_inject.weight
+BYTES DIFFER blk.38.hc_attn_up.weight
+BYTES DIFFER blk.39.hc_attn_down_inject.weight
+BYTES DIFFER blk.39.hc_attn_up.weight
+BYTES DIFFER blk.0.hc_attn_down_inject.weight
+BYTES DIFFER blk.0.hc_attn_up.weight
+BYTES DIFFER blk.1.hc_attn_down_inject.weight
+BYTES DIFFER blk.10.hc_attn_down_inject.weight
+BYTES DIFFER blk.11.hc_attn_down_inject.weight
+BYTES DIFFER blk.12.hc_attn_down_inject.weight
+BYTES DIFFER blk.14.hc_attn_down_inject.weight
+BYTES DIFFER blk.15.hc_attn_down_inject.weight
+BYTES DIFFER blk.15.hc_attn_up.weight
+BYTES DIFFER blk.16.hc_attn_down_inject.weight
+BYTES DIFFER blk.16.hc_attn_up.weight
+BYTES DIFFER blk.17.hc_attn_down_inject.weight
+BYTES DIFFER blk.17.hc_attn_up.weight
+BYTES DIFFER blk.18.hc_attn_down_inject.weight
+BYTES DIFFER blk.18.hc_attn_up.weight
+BYTES DIFFER blk.19.hc_attn_down_inject.weight
+BYTES DIFFER blk.19.hc_attn_up.weight
+BYTES DIFFER blk.2.hc_attn_down_inject.weight
+BYTES DIFFER blk.2.hc_attn_up.weight
+BYTES DIFFER blk.20.hc_attn_down_inject.weight
+BYTES DIFFER blk.21.hc_attn_down_inject.weight
+BYTES DIFFER blk.27.hc_attn_down_inject.weight
+BYTES DIFFER blk.27.hc_attn_up.weight
+BYTES DIFFER blk.28.hc_attn_down_inject.weight
+BYTES DIFFER blk.28.hc_attn_up.weight
+BYTES DIFFER blk.29.hc_attn_down_inject.weight
+BYTES DIFFER blk.29.hc_attn_up.weight
+BYTES DIFFER blk.3.hc_attn_down_inject.weight
+BYTES DIFFER blk.3.hc_attn_up.weight
+BYTES DIFFER blk.30.hc_attn_down_inject.weight
+BYTES DIFFER blk.30.hc_attn_up.weight
+BYTES DIFFER blk.31.hc_attn_down_inject.weight
+BYTES DIFFER blk.31.hc_attn_up.weight
+BYTES DIFFER blk.32.hc_attn_down_inject.weight
+BYTES DIFFER blk.32.hc_attn_up.weight
+BYTES DIFFER blk.33.hc_attn_down_inject.weight
+BYTES DIFFER blk.34.hc_attn_down_inject.weight
+BYTES DIFFER blk.35.hc_attn_down_inject.weight
+BYTES DIFFER blk.37.hc_attn_down_inject.weight
+BYTES DIFFER blk.4.hc_attn_down_inject.weight
+BYTES DIFFER blk.4.hc_attn_up.weight
+BYTES DIFFER blk.5.hc_attn_down_inject.weight
+BYTES DIFFER blk.5.hc_attn_up.weight
+BYTES DIFFER blk.6.hc_attn_down_inject.weight
+BYTES DIFFER blk.6.hc_attn_up.weight
+BYTES DIFFER blk.7.hc_attn_down_inject.weight
+BYTES DIFFER blk.7.hc_attn_up.weight
+BYTES DIFFER blk.8.hc_attn_down_inject.weight
+BYTES DIFFER blk.8.hc_attn_up.weight
+BYTES DIFFER blk.9.hc_attn_down_inject.weight
+BYTES DIFFER blk.9.hc_attn_up.weight
+  SHAPE blk.N.hc_attn_norm.weight (8192,) (8192, 1, 1, 1) x 40
+  SHAPE blk.N.ffn_gate_exps.weight (2048, 512, 256) (2048, 512, 256, 1) x 40
+  SHAPE blk.N.ffn_up_exps.weight (2048, 512, 256) (2048, 512, 256, 1) x 40
+  SHAPE per_layer_token_embd.weight (128, 160003584) (128, 160003584, 1, 1) x 1
+  SHAPE blk.N.ffn_down_exps.weight (512, 2048, 256) (512, 2048, 256, 1) x 40
+  SHAPE blk.N.ssm_conv1d.weight (4, 8192) (4, 8192, 1, 1) x 30
+  SHAPE blk.N.ffn_down_shexp.weight (512, 2048) (512, 2048, 1, 1) x 40
+  SHAPE blk.N.hc_attn_up.weight (256, 8192) (256, 8192, 1, 1) x 40
+  SHAPE blk.N.hc_ffn_norm.weight (8192,) (8192, 1, 1, 1) x 40
+  SHAPE blk.N.ffn_gate_inp.weight (2048, 256) (2048, 256, 1, 1) x 40
+  SHAPE blk.N.hc_ffn_up.weight (256, 8192) (256, 8192, 1, 1) x 40
+  SHAPE blk.N.indexer.q_proj.weight (2048, 512) (2048, 512, 1, 1) x 10
+  SHAPE blk.N.indexer.k_proj.weight (2048, 128) (2048, 128, 1, 1) x 10
+  SHAPE blk.N.ssm_out.weight (4096, 2048) (4096, 2048, 1, 1) x 30
+  SHAPE blk.N.attn_qkv_gate.weight (2048, 12288) (2048, 12288, 1, 1) x 30
+  SHAPE blk.N.ffn_gate_shexp.weight (2048, 512) (2048, 512, 1, 1) x 40
+  SHAPE blk.N.ffn_up_shexp.weight (2048, 512) (2048, 512, 1, 1) x 40
+  SHAPE blk.N.attn_output.weight (4096, 2048) (4096, 2048, 1, 1) x 10
+  SHAPE blk.N.hc_ffn_down_inject.weight (8192, 260) (8192, 260, 1, 1) x 40
+  SHAPE blk.N.ffn_gate_inp_shexp.weight (2048,) (2048, 1, 1, 1) x 40
+  SHAPE output.weight (2048, 248320) (2048, 248320, 1, 1) x 1
+  SHAPE token_embd.weight (2048, 248320) (2048, 248320, 1, 1) x 1
+  SHAPE blk.N.ssm_beta_alpha.weight (2048, 64) (2048, 64, 1, 1) x 30
+  SHAPE blk.N.ple_key.weight (2048, 8192) (2048, 8192, 1, 1) x 1
+  SHAPE blk.N.ple_norm_query.weight (8192,) (8192, 1, 1, 1) x 1
+  SHAPE blk.N.ple_value.weight (2048, 2048) (2048, 2048, 1, 1) x 1
+  SHAPE blk.N.attn_k.weight (2048, 512) (2048, 512, 1, 1) x 10
+  SHAPE blk.N.attn_q.weight (2048, 8192) (2048, 8192, 1, 1) x 10
+  SHAPE blk.N.attn_v.weight (2048, 512) (2048, 512, 1, 1) x 10
+  SHAPE blk.N.hc_attn_down_inject.weight (8192, 260) (8192, 260, 1, 1) x 40
+  SHAPE blk.N.ssm_a (32,) (32, 1, 1, 1) x 30
+  SHAPE blk.N.ssm_dt.bias (32,) (32, 1, 1, 1) x 30
+  SHAPE blk.N.ssm_norm.weight (128,) (128, 1, 1, 1) x 30
+  SHAPE output_hc_norm.weight (8192,) (8192, 1, 1, 1) x 1
+  SHAPE output_hc_down.weight (8192, 256) (8192, 256, 1, 1) x 1
+  SHAPE output_hc_up.weight (256, 8192) (256, 8192, 1, 1) x 1
+  SHAPE blk.N.ple_conv1d.weight (4, 8192) (4, 8192, 1, 1) x 1
+  SHAPE blk.N.ple_norm_conv.weight (8192,) (8192, 1, 1, 1) x 1
+  SHAPE blk.N.ple_norm_key.weight (8192,) (8192, 1, 1, 1) x 1
+  SHAPE blk.N.indexer.k_norm.weight (128,) (128, 1, 1, 1) x 10
+  SHAPE blk.N.indexer.q_norm.weight (128,) (128, 1, 1, 1) x 10
+  SHAPE blk.N.attn_k_norm.weight (256,) (256, 1, 1, 1) x 10
+  SHAPE blk.N.attn_q_norm.weight (256,) (256, 1, 1, 1) x 10
+  blk.N.hc_ffn_up.weight               BF16  -> Q8_0  x40    167.8 ->   89.1 MB
+  blk.N.ssm_out.weight                 Q8_0  -> Q4_K  x30    267.4 ->  141.6 MB
+  blk.N.attn_qkv_gate.weight           Q8_0  -> Q4_K  x30    802.2 ->  424.7 MB
+  blk.N.hc_ffn_down_inject.weight      BF16  -> Q8_0  x40    170.4 ->   90.5 MB
+  output.weight                        Q8_0  -> Q4_K  x1     540.3 ->  286.1 MB
+  output_hc_down.weight                BF16  -> Q8_0  x1       4.2 ->    2.2 MB
+  output_hc_up.weight                  BF16  -> Q8_0  x1       4.2 ->    2.2 MB
+unchanged tensors verified 659, mismatched 80; weights read per token 3.27 -> 2.35 GB

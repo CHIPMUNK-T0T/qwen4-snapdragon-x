@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>デジタル時計</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      font-family: 'Segoe UI', 'Hiragino Sans', 'Meiryo', sans-serif;
+      color: #fff;
+    }
+
+    .clock-container {
+      text-align: center;
+      padding: 3rem 4rem;
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 24px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+      backdrop-filter: blur(10px);
+    }
+
+    #time {
+      font-size: 7rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 0 30px rgba(120, 200, 255, 0.5);
+      color: #e0f0ff;
+      line-height: 1.1;
+    }
+
+    #seconds {
+      font-size: 2.5rem;
+      font-weight: 300;
+      color: rgba(160, 210, 255, 0.8);
+      vertical-align: super;
+    }
+
+    #date {
+      margin-top: 1.5rem;
+      font-size: 1.8rem;
+      font-weight: 400;
+      color: rgba(200, 220, 255, 0.85);
+      letter-spacing: 0.1em;
+    }
+
+    .label {
+      margin-top: 2rem;
+      font-size: 0.9rem;
+      text-transform: uppercase;
+      letter-spacing: 0.3em;
+      color: rgba(255, 255, 255, 0.3);
+    }
+
+    @media (max-width: 600px) {
+      #time {
+        font-size: 3.5rem;
+      }
+      #seconds {
+        font-size: 1.4rem;
+      }
+      #date {
+        font-size: 1.2rem;
+      }
+      .clock-container {
+        padding: 2rem 1.5rem;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="clock-container">
+    <div id="time">--:--</div>
+    <div id="date">----年--月--日</div>
+    <div class="label">Current Time</div>
+  </div>
+
+  <script>
+    const WEEKDAYS_JA = ['日', '月', '火', '水', '木', '金', '土'];
+
+    function pad(n) {
+      return String(n).padStart(2, '0');
+    }
+
+    function updateClock() {
+      const now = new Date();
+
+      const hours = pad(now.getHours());
+      const minutes = pad(now.getMinutes());
+      const seconds = pad(now.getSeconds());
+
+      document.getElementById('time').innerHTML =
+        `${hours}:${minutes}<span id="seconds">${seconds}</span>`;
+
+      const year = now.getFullYear();
+      const month = now.getMonth() + 1;
+      const day = now.getDate();
+      const weekday = WEEKDAYS_JA[now.getDay()];
+
+      document.getElementById('date').textContent =
+        `${year}年${month}月${day}日(${weekday})`;
+    }
+
+    updateClock();
+    setInterval(updateClock, 200);
+  </script>
+</body>
+</html>

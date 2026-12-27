@@ -1,0 +1,30 @@
+== NHVX=2
+RESULT 0 of 3528 ops wrong, 41.76 ms per op
+== NHVX=4
+pass 102 op 19:
+  expert 32 row 0 of 2: 64 values wrong (0 are zero), column blocks 14 15; now -0.2437 should be 0.0673
+    fit 0.0030: up from token 42 shifted by -64 columns
+  expert 32 row 1 of 2: 64 values wrong (0 are zero), column blocks 14 15; now 0.0253 should be 0.0028
+    fit 0.0032: up from token 117 shifted by -64 columns
+    fit 0.6197: gate from token 117 shifted by -64 columns
+pass 128 op 0:
+  expert 103 row 0 of 1: 64 values wrong (0 are zero), column blocks 14 15; now -0.3884 should be 0.1606
+    fit 0.0022: up from token 51 shifted by -64 columns
+pass 169 op 3:
+  expert 230 row 0 of 1: 64 values wrong (0 are zero), column blocks 14 15; now 0.3923 should be 0.4451
+    fit 0.0035: gate from token 26 shifted by -64 columns
+    fit 0.7549: up from token 26 shifted by -64 columns
+pass 172 op 8:
+  expert 89 row 8 of 16: 64 values wrong (0 are zero), column blocks 14 15; now -0.0831 should be 0.0044
+    fit 0.0034: gate from token 57 shifted by -64 columns
+    fit 0.7624: up from token 57 shifted by -64 columns
+  expert 89 row 9 of 16: 64 values wrong (0 are zero), column blocks 14 15; now -0.2393 should be 0.4807
+    fit 0.0028: gate from token 71 shifted by -64 columns
+    fit 0.6549: up from token 71 shifted by -64 columns
+RESULT 4 of 5136 ops wrong, 28.38 ms per op
+== NHVX=1
+RESULT 0 of 2160 ops wrong, 68.85 ms per op
+== NHVX=3
+RESULT 0 of 4416 ops wrong, 33.18 ms per op
+
+[exited with code 0]

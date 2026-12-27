@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clock</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: #1e1e3e;
+    background-image:
+      radial-gradient(90% 65% at 50% 6%, rgba(103, 103, 180, 0.35), rgba(0, 0, 0, 0) 60%),
+      radial-gradient(130% 100% at 50% 115%, rgba(8, 8, 22, 0.75), rgba(0, 0, 0, 0) 55%),
+      linear-gradient(160deg, #2c2c56 0%, #23234b 45%, #1a1a38 100%);
+    font-family: "Helvetica Neue", Helvetica, Arial, "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif;
+    overflow: hidden;
+  }
+
+  .card {
+    width: 258px;
+    padding: 52px 20px 44px;
+    border-radius: 26px;
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02) 60%);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow:
+      0 24px 60px rgba(0, 0, 0, 0.45),
+      0 8px 24px rgba(0, 0, 0, 0.30),
+      inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 32px;
+  }
+
+  .time {
+    color: #eef0ff;
+    font-size: 52px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 1px;
+    text-shadow: 0 0 22px rgba(140, 150, 255, 0.45);
+    white-space: nowrap;
+  }
+
+  .time .sec {
+    font-size: 21px;
+    font-weight: 600;
+    color: #8a91d6;
+    vertical-align: top;
+    margin-left: 5px;
+    text-shadow: none;
+  }
+
+  .date {
+    color: #bfc4e2;
+    font-size: 17px;
+    letter-spacing: 1px;
+  }
+
+  .label {
+    color: rgba(158, 165, 208, 0.48);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 6px;
+    text-indent: 6px; /* 字間で寄って見える分の補正 */
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="time">
+      <span id="hm">--:--</span><span class="sec" id="ss">--</span>
+    </div>
+    <div class="date" id="date">----</div>
+    <div class="label">CURRENT TIME</div>
+  </div>
+
+<script>
+  var DAYS = ['日', '月', '火', '水', '木', '金', '土'];
+
+  function pad(n) {
+    return (n < 10 ? '0' : '') + n;
+  }
+
+  function update() {
+    var now = new Date();
+
+    document.getElementById('hm').textContent = pad(now.getHours()) + ':' + pad(now.getMinutes());
+    document.getElementById('ss').textContent = pad(now.getSeconds());
+
+    document.getElementById('date').textContent =
+      now.getFullYear() + '年' + (now.getMonth() + 1) + '月' + now.getDate() + '日(' + DAYS[now.getDay()] + ')';
+  }
+
+  update();
+  setInterval(update, 250);
+</script>
+</body>
+</html>

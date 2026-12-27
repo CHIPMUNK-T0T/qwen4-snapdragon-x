@@ -1,0 +1,12 @@
+/build/
+/models/
+# 配布物の DLL と SDK。GenieX は再配布の条件を確かめるまで入れない。ヘッダーだけを入れる
+/third_party/*
+!/third_party/llama.cpp-*-headers/
+!/third_party/llama.cpp-*-mtmd/
+# 試験のたびに書き換わる記録
+/results/check/
+/results/api/
+# 公開していない文章が入っている
+/results/stage0/kv/mixed.txt
+__pycache__/

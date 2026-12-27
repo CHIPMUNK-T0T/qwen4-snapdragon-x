@@ -1,0 +1,8 @@
+== NHVX=3 OPLOWER=1 watch=^(linear_attn_out|attn_output|ffn_out|l_last)-
+RESULT 152 outputs watched, 0 of 106 passes differ (3.98 s per pass)
+== NHVX=4 OPLOWER=0 watch=^(linear_attn_out|attn_output|ffn_out|l_last)-
+RESULT 152 outputs watched, 0 of 113 passes differ (3.73 s per pass)
+== NHVX=3 OPLOWER=0 watch=none
+RESULT 0 outputs watched, 0 of 150 passes differ (4.00 s per pass)
+
+[exited with code 0]

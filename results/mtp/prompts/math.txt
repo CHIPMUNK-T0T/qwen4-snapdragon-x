@@ -1,0 +1,4 @@
+<|im_start|>user
+A train travels 120 km at 80 km/h, then 90 km at 60 km/h. What is its average speed for the whole trip? Show each step.<|im_end|>
+<|im_start|>assistant
+<think></think>

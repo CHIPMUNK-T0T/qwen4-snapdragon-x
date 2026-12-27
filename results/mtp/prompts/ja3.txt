@@ -1,0 +1,4 @@
+<|im_start|>user
+冷蔵庫が食べ物を冷やす仕組みを、中学生にも分かるように順を追って説明してください。<|im_end|>
+<|im_start|>assistant
+<think></think>

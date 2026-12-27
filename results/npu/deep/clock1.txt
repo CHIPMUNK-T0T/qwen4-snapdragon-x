@@ -1,0 +1,24 @@
+start: PC free 48.6 GB (54.2 GB can be allocated), private 0.0 GB
+NPU ready in 32.1 s
+NPU loaded: PC free 28.2 GB (33.8 GB can be allocated), private 0.2 GB
+model loaded: PC free 27.8 GB (33.4 GB can be allocated), private 0.7 GB
+depth 196608: CPU state 2.28 GB
+  mode -
+  NPU: 5120 tokens in 62.28 s = to NPU 2.11 + from NPU 0.093 + setup 1.88 + compute 58.20 (88.0 tok/s), work memory 6.74 GB 
+  each 512: 7.69 6.11 5.81 5.71 5.56 5.35 5.28 5.00 4.94 5.10 s
+  CPU: reads 115.7 tok/s, generates 25.4 tok/s (39.3 ms)
+depth 196608: CPU state 2.23 GB
+  mode q
+  NPU: 5120 tokens in 57.10 s = to NPU 1.26 + from NPU 0.142 + setup 1.14 + compute 54.56 (93.8 tok/s), work memory 6.60 GB 
+  each 512: 7.27 5.84 5.45 5.40 5.17 5.02 4.89 4.59 4.55 4.76 s
+  CPU: reads 115.5 tok/s, generates 25.7 tok/s (38.9 ms)
+depth 196608: CPU state 2.23 GB
+  mode s
+  NPU: 5120 tokens in 54.63 s = to NPU 1.24 + from NPU 0.031 + setup 1.14 + compute 52.22 (98.1 tok/s), work memory 6.58 GB 
+  each 512: 6.91 5.52 5.21 5.16 4.95 4.79 4.72 4.44 4.35 4.56 s
+  CPU: reads 115.7 tok/s, generates 25.5 tok/s (39.3 ms)
+depth 196608: CPU state 2.23 GB
+  mode -
+  NPU: 5120 tokens in 56.98 s = to NPU 1.21 + from NPU 0.107 + setup 1.17 + compute 54.49 (94.0 tok/s), work memory 6.59 GB 
+  each 512: 7.24 5.82 5.48 5.42 5.17 4.99 4.95 4.63 4.50 4.78 s
+  CPU: reads 115.4 tok/s, generates 24.6 tok/s (40.6 ms)

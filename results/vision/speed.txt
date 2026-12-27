@@ -1,0 +1,42 @@
+locked by speed
+== v12.1
+ja1.tok draft 0: 33.80 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+ja1.tok draft 2: 38.14 tok/s, 96 tokens, same output, accepted 0.75 per round, hit 53% 41% [41/108]
+code.tok draft 0: 33.74 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+code.tok draft 2: 57.21 tok/s, 96 tokens, same output, accepted 1.59 per round, hit 86% 84% [59/73]
+en1.tok draft 0: 33.59 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+en1.tok draft 2: 46.69 tok/s, 96 tokens, same output, accepted 1.13 per round, hit 71% 59% [51/88]
+LIMIT before 100 after 100
+METER d2      96 tokens   2.057 s    46.7 tok/s | SYS  39.5 W PSU  33.6 W CPU  21.4 W | cores own  7.7 other  0.4 | meter 2.01 s
+LIMIT before 100 after 100
+== new.1
+ja1.tok draft 0: 37.01 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+ja1.tok draft 2: 40.09 tok/s, 96 tokens, same output, accepted 0.75 per round, hit 53% 41% [41/108]
+code.tok draft 0: 37.04 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+code.tok draft 2: 58.69 tok/s, 96 tokens, same output, accepted 1.59 per round, hit 86% 84% [59/73]
+en1.tok draft 0: 37.06 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+en1.tok draft 2: 48.97 tok/s, 96 tokens, same output, accepted 1.13 per round, hit 71% 59% [51/88]
+LIMIT before 100 after 100
+METER d2      96 tokens   1.961 s    49.0 tok/s | SYS  20.9 W PSU  19.4 W CPU  11.8 W | cores own  7.9 other  0.2 | meter 2.02 s
+LIMIT before 100 after 97
+== new.2
+ja1.tok draft 0: 37.00 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+ja1.tok draft 2: 39.96 tok/s, 96 tokens, same output, accepted 0.75 per round, hit 53% 41% [41/108]
+code.tok draft 0: 36.88 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+code.tok draft 2: 58.87 tok/s, 96 tokens, same output, accepted 1.59 per round, hit 86% 84% [59/73]
+en1.tok draft 0: 36.92 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+en1.tok draft 2: 48.88 tok/s, 96 tokens, same output, accepted 1.13 per round, hit 71% 59% [51/88]
+LIMIT before 100 after 100
+METER d2      96 tokens   1.964 s    48.9 tok/s | SYS  36.4 W PSU  30.8 W CPU  20.3 W | cores own  7.9 other  0.4 | meter 2.01 s
+LIMIT before 100 after 100
+== v12.2
+ja1.tok draft 0: 36.96 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+ja1.tok draft 2: 40.05 tok/s, 96 tokens, same output, accepted 0.75 per round, hit 53% 41% [41/108]
+code.tok draft 0: 37.04 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+code.tok draft 2: 58.68 tok/s, 96 tokens, same output, accepted 1.59 per round, hit 86% 84% [59/73]
+en1.tok draft 0: 36.97 tok/s, 96 tokens, same output, accepted 0.00 per round, hit [0/0]
+en1.tok draft 2: 49.06 tok/s, 96 tokens, same output, accepted 1.13 per round, hit 71% 59% [51/88]
+LIMIT before 100 after 100
+METER d2      96 tokens   1.958 s    49.0 tok/s | SYS  48.6 W PSU  41.6 W CPU  28.7 W | cores own  7.9 other  0.2 | meter 2.00 s
+LIMIT before 100 after 97
+released

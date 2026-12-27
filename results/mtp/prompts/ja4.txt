@@ -1,0 +1,4 @@
+<|im_start|>user
+雨の日の小さな喫茶店を舞台に、店主と常連客の会話を中心にした短い物語を書いてください。<|im_end|>
+<|im_start|>assistant
+<think></think>

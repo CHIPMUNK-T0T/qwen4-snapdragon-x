@@ -1,0 +1,4 @@
+<|im_start|>user
+在宅勤務を始めたばかりの友人に、集中力を保つ工夫を手紙のような文体で伝えてください。<|im_end|>
+<|im_start|>assistant
+<think></think>

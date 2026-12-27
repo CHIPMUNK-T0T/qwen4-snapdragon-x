@@ -1,0 +1,4 @@
+<|im_start|>user
+Write a Python class implementing an LRU cache with get and put in O(1), with type hints and a short usage example.<|im_end|>
+<|im_start|>assistant
+<think></think>
