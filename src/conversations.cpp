@@ -6,8 +6,6 @@
 #include <optional>
 
 namespace qwen4 {
-using Clock = std::chrono::steady_clock;
-static double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 static constexpr int NPU_BUSY_MIN = 2048;   // NPU が他の会話を読んでいるとき、これより短い入力は待たずに CPU で読む
 // これより長い会話では、DEEP_MIN 未満の追加は CPU のほうが速い (12.5万の後の1,301トークンが NPU 21.6 秒、CPU 12.3 秒)
@@ -50,7 +48,7 @@ void Turn::give() {
     cv_.notify_all();
 }
 void Turn::pass() {
-    if (since(from_) > 0.1 && wanted()) {
+    if (seconds(from_) > 0.1 && wanted()) {
         give();
         take();
     }
@@ -95,7 +93,7 @@ std::string Conversations::run(Job & j) {
     j.cached = from;
     j.read = from;
     const float * logits = read_all(j, s, cpu);
-    const double read_s = since(t0);
+    const double read_s = seconds(t0);
 
     const auto t1 = Clock::now();
     ReplyWriter out(j, t_, marks_, replies_);
@@ -110,7 +108,7 @@ std::string Conversations::run(Job & j) {
     if (j.cancel) throw Cancelled();
     const std::string end = out.finish();
     fprintf(stderr, "slot %d: %zu tokens (%d kept, %zu read in %.2f s, %d of them on the NPU), %d generated at %.1f tok/s, drafts accepted %d/%d\n",
-        (int) (&s - slots_.data()), j.tok.size(), j.cached, j.tok.size() - (size_t) j.cached, read_s, j.by_npu, j.made, j.made / std::max(since(t1), 1e-9),
+        (int) (&s - slots_.data()), j.tok.size(), j.cached, j.tok.size() - (size_t) j.cached, read_s, j.by_npu, j.made, j.made / std::max(seconds(t1), 1e-9),
         std::accumulate(ss.hit, ss.hit + SPEC_MAX, 0), ss.drafted);
     return end;
 }
@@ -142,11 +140,11 @@ bool Conversations::make_room(int64_t need, int64_t most, const Slot * keep) {
     std::sort(old.begin(), old.end(), [](const Old & a, const Old & b) { return a.used < b.used; });
     const int64_t used = keep_free() + promised();
     int64_t room = free_memory().physical - used, lost = 0;
-    if (room < need) {   // N-gram 表のページは、読んだ分だけ溜まる (1トークン約16KB、最大11.5GB)。会話を捨てる前に手放す
-        const auto t = Clock::now();
+    if (room < need && seconds(dropped_) > 1) {   // N-gram 表のページは、読んだ分だけ溜まる (1トークン約16KB、最大11.5GB)。会話を捨てる前に手放す
+        const auto t = dropped_ = Clock::now();   // 空くのを待つ間は 20 ms ごとに呼ばれるので、1秒に1回まで
         drop_file_pages();
         const int64_t now = free_memory().physical - used;
-        if (now - room > 100 << 20) fprintf(stderr, "released %.1f GB of model file pages in %.0f ms\n", (now - room) / GB, since(t) * 1000);
+        if (now - room > 100 << 20) fprintf(stderr, "released %.1f GB of model file pages in %.0f ms\n", (now - room) / GB, seconds(t) * 1000);
         room = now;
     }
     size_t n = 0;
@@ -208,7 +206,7 @@ Conversations::Slot & Conversations::choose(const Job & j, int & from, Hold & cp
                     best = &s;
                 }
             } else if (s.by->cancel) soon = std::max(soon, r);
-            else if (since(t0) < 0.5) maybe = std::max(maybe, r);
+            else if (seconds(t0) < 0.5) maybe = std::max(maybe, r);
         }
         for (const Lead & l : leads_)
             if (!l.by->cancel && starts_with(j, l.by->tok, l.by->images, (size_t) l.n)) soon = std::max(soon, l.n);
@@ -224,8 +222,11 @@ Conversations::Slot & Conversations::choose(const Job & j, int & from, Hold & cp
             Slot & s = best ? *best : oldest();
             const int64_t need = (goal(j) - from) * token_bytes() + (best ? FIXED : 2 * FIXED - held(s)) + (j.images.empty() || vision_ ? 0 : VISION);
             if (make_room(need, INT64_MAX, &s) || need <= SMALL) {
-                if (best) rewind(s, from);
-                else from = begin(s, j);
+                try {   // 読み始めてから足りなくならないように、この要求が届く長さまで先に取る
+                    if (best) rewind(s, from);
+                    else from = begin(s, j);
+                    s.st->room((int) std::min<int64_t>(goal(j), o_.ctx));
+                } catch (const std::bad_alloc &) { throw NoMemory("not enough memory for this conversation"); }
                 s.by = &j;
                 return s;
             }
@@ -261,9 +262,7 @@ void Conversations::rewind(Slot & s, int from) {
 // 新しい会話を始める。出だしの写しがあれば、その続きから。どこまで読んであるかを返す
 int Conversations::begin(Slot & s, const Job & j) {
     s.clear();
-    try {
-        s.st = std::make_unique<State>(o_.ctx, o_.kv);
-    } catch (const std::bad_alloc &) { throw NoMemory("not enough memory for a new conversation"); }
+    s.st = std::make_unique<State>(o_.ctx, o_.kv);
     if (Shared * b = find_shared(j)) {
         b->used = clock_ + 1;
         b->p->load(*s.st);
@@ -327,7 +326,7 @@ void Conversations::encode_images(Job & j, State & st) {
             if (j.cancel) throw Cancelled();
             cpu_.pass();
         }));
-        fprintf(stderr, "image: %d x %d tokens in %.2f s\n", m.cols, m.rows, since(t));
+        fprintf(stderr, "image: %d x %d tokens in %.2f s\n", m.cols, m.rows, seconds(t));
     }
     st.images = j.images;
     j.pixels.clear();
@@ -414,7 +413,7 @@ void Conversations::read_npu(Job & j, State & st, int n, Hold & cpu) {
         cpu.take();
         j.by_npu += count;
         if (o_.draft) m_.warm_mtp(st, hidden.data(), (int) (hidden.size() / HCD), [&] { cpu_.pass(); });
-    } catch (const Cancelled &) { throw; } catch (const std::exception & e) {
+    } catch (const std::exception & e) {   // 取り消し (Cancelled) は、そのまま上へ抜ける
         cpu.take();
         if (st.pos == n) throw;
         fprintf(stderr, "NPU failed (%s), reading on the CPU\n", e.what());

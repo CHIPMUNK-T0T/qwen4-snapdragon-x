@@ -31,7 +31,7 @@ private:
     std::condition_variable cv_;
     std::deque<uint64_t> queue_;   // 先頭が使用中
     uint64_t last_ = 0;
-    std::chrono::steady_clock::time_point from_;
+    Clock::time_point from_;
 };
 // 番を持つ。どの経路で抜けても返す
 class Hold {
@@ -133,6 +133,7 @@ private:
     std::unique_ptr<Vision> vision_;
     Turn cpu_, npu_turn_;
     std::atomic<int64_t> npu_due_{ 0 };   // NPU の計算用に、これから確保する分
+    Clock::time_point dropped_{};   // モデルのファイルのページを最後に手放した時刻
     std::atomic<int64_t> npu_left_{ 0 };   // NPU が読んでいる会話と順番待ちの会話の、残りのトークン数
 
     std::vector<Slot> slots_;

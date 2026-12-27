@@ -687,7 +687,7 @@ private:
         const Json * s;
     };
     void leaves(const Json & s, const std::string & path, std::vector<Leaf> & out, int depth) const {
-        if (depth > 8) throw Bad{ path + ": the choices are nested too deeply" };
+        if (depth > 8 || out.size() > 4096) throw Bad{ path + ": the choices are nested too deeply" };
         if (s.kind == Json::BOOL && s.b) {
             out.push_back({ "any", &s });
             return;
@@ -822,35 +822,33 @@ private:
     }
 
     // ---- 仕上げ。終われない道に印を付け、何も書かずに回り続ける定義を断る
+    // f(節) がどれも false を返すまで全部の節に繰り返す。長い文字列の節は番号の順か逆順につながっているので、向きを交互に変えると数回で済む
+    template <class F> void settle(F f) {
+        const size_t n = n_.size();
+        for (bool go = true, back = false; go; back = !back) {
+            go = false;
+            for (size_t i = 0; i < n; i++) go |= f(back ? n - 1 - i : i);
+        }
+    }
     void finish(int start) {
         n_[POP].height = 0;
-        for (bool go = true; go;) {
-            go = false;
-            for (Node & n : n_) {
-                int h = n.height;
-                for (const Edge & e : n.e) h = std::min(h, n_[(size_t) e.to].height);
-                for (const Eps & p : n.p)
-                    h = std::min(h, p.op == Eps::CALL ? std::max(n_[(size_t) p.a].height + 1, n_[(size_t) p.to].height) : n_[(size_t) p.to].height);
-                if (h < n.height) {
-                    n.height = h;
-                    go = true;
-                }
-            }
-        }
+        settle([&](size_t i) {
+            Node & n = n_[i];
+            int h = n.height;
+            for (const Edge & e : n.e) h = std::min(h, n_[(size_t) e.to].height);
+            for (const Eps & p : n.p)
+                h = std::min(h, p.op == Eps::CALL ? std::max(n_[(size_t) p.a].height + 1, n_[(size_t) p.to].height) : n_[(size_t) p.to].height);
+            return std::exchange(n.height, h) != h;
+        });
         if (n_[(size_t) start].height > MAX_DEPTH) throw Bad{ "no finite value satisfies the schema, or it is nested too deeply" };
         std::vector<char> empty(n_.size()), seen(n_.size());
         empty[POP] = 1;
-        for (bool go = true; go;) {
-            go = false;
-            for (size_t i = 0; i < n_.size(); i++)
-                if (!empty[i])
-                    for (const Eps & p : n_[i].p)
-                        if (empty[(size_t) p.to] && (p.op != Eps::CALL || empty[(size_t) p.a])) {
-                            empty[i] = 1;
-                            go = true;
-                            break;
-                        }
-        }
+        settle([&](size_t i) {
+            const auto & p = n_[i].p;
+            return !empty[i] && (empty[i] = std::any_of(p.begin(), p.end(), [&](const Eps & x) {
+                return empty[(size_t) x.to] && (x.op != Eps::CALL || empty[(size_t) x.a]);
+            }));
+        });
         for (int r = 0; r < (int) n_.size(); r++) {   // 深さ優先でたどり、戻ってきたら回っている
             if (seen[(size_t) r]) continue;
             std::vector<std::pair<int, size_t>> st{ { r, 0 } };
@@ -936,7 +934,6 @@ public:
         calls_ = g_->calls;
     }
     bool free() const { return free_; }   // 今は何でも書ける (許可を調べなくてよい)
-    bool complete() const { return !free_ && done(at_); }
     // 次にこの語を書いてよいか
     bool allow(int id) {
         if (free_) return true;
@@ -967,7 +964,7 @@ public:
             calls_ = false;
             for (const int c : sets_[(size_t) at_]) free_ = free_ || g_->at(cells_[(size_t) c].node).loose;
         }
-        if (sets_.size() > 16384) shrink();
+        if (sets_.size() > 16384 || cells_.size() > 1 << 20) shrink();
     }
     // 書いてよい語の一覧 (1語1ビット)。同じ位置のものは覚えておく
     const std::vector<uint64_t> & mask() {
@@ -1030,6 +1027,7 @@ private:
     std::vector<Cell> cells_;
     std::vector<unsigned> mark_;
     unsigned epoch_ = 0;
+    size_t left_ = 0;   // この1バイトで、あといくつの節を調べてよいか
     std::unordered_map<std::array<int, 3>, int, Hash> cell_id_;
     std::vector<int> out_;
     std::vector<Cell> todo_;
@@ -1070,9 +1068,15 @@ private:
         return it->second;
     }
     bool done(int s) const { return !sets_[(size_t) s].empty() && sets_[(size_t) s][0] == 0; }
-    int open(int node) {
+    // あいまいな再帰 (同じ並びを何通りにも読める schema) では、戻り先の組み合わせが1文字ごとに倍になるので、1バイトで調べる節の数を限る。
+    // 残した節からは必ず終われるので、行き止まりにはならない。あいまいでなければ、1つの節は1回しか調べないので届かない
+    void restart() {
         epoch_++;
         out_.clear();
+        left_ = g_->size() + 4096;
+    }
+    int open(int node) {
+        restart();
         reach(node, 0, -1, 0);
         return state();
     }
@@ -1086,6 +1090,8 @@ private:
             if (c.depth + g_->at(c.node).height > Grammar::MAX_DEPTH) continue;
             const int me = cell(c.node, c.count, c.up, c.depth);
             if (mark_[(size_t) me] == epoch_) continue;
+            if (!left_) return todo_.clear();
+            left_--;
             mark_[(size_t) me] = epoch_;
             const Grammar::Node & n = g_->at(c.node);
             if (!n.e.empty() || !me) out_.push_back(me);
@@ -1106,8 +1112,7 @@ private:
     int next(int s, uint8_t b) {
         const int t = go_[(size_t) s * 256 + b];
         if (t >= 0) return t;
-        epoch_++;
-        out_.clear();
+        restart();
         for (size_t i = 0; i < sets_[(size_t) s].size(); i++) {
             const Cell c = cells_[(size_t) sets_[(size_t) s][i]];
             for (const auto & e : g_->at(c.node).e)

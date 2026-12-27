@@ -98,6 +98,7 @@ void advance(State & st, const int32_t * tok, int n) {
 void Model::take_rows(State & st, const KvRows & r, int n) const {
     constexpr int KVD = KV_HEADS * HEAD_DIM;
     if (r.from < st.pos || r.to > n || n > st.n_ctx) throw std::runtime_error("bad KV rows");
+    st.room(n);
     for (int j = 0; j < N_LAYER / 4; j++) {
         const int il = 4 * j + 3;
         float x[KVD];
@@ -109,16 +110,12 @@ void Model::take_rows(State & st, const KvRows & r, int n) const {
         };
         put(st.k[il], r.k[j]);
         put(st.v[il], r.v[j]);
-        auto raw = [&](int p, float * y) { f16_row(r.ik[j] + (size_t) p * IDX_DIM * 4, y, IDX_DIM); };
-        for (int b = r.from / POOL; b < r.to / POOL; b++) {   // 4トークンごとの平均は、step と同じ式で作り直す
-            float mean[IDX_DIM] = {}, y[IDX_DIM], *dst = &st.ip[il][(size_t) b * IDX_DIM];
-            for (int t = POOL - 1; t >= 0; t--) {
-                raw(b * POOL + t, y);
-                for (int i = 0; i < IDX_DIM; i++) mean[i] += y[i] / POOL;
-            }
-            rms_norm(mean, l_[il].ikn, dst, IDX_DIM);
-            rope(dst, st.place(b * POOL));
-        }
+        auto raw = [&](int p, float * y) {
+            f16_row(r.ik[j] + (size_t) p * IDX_DIM * 4, y, IDX_DIM);
+            return y;
+        };
+        for (int b = r.from / POOL; b < r.to / POOL; b++)
+            block_key([&](int t) { return raw((b + 1) * POOL - 1 - t, x); }, l_[il].ikn, st.place(b * POOL), &st.ip[il][(size_t) b * IDX_DIM]);
         if (r.to == n)
             for (int p = std::max(st.pos, n - IK_RING); p < n; p++) raw(p, &st.ik[il][(size_t) (p % IK_RING) * IDX_DIM]);
     }
@@ -145,19 +142,25 @@ void Model::read_npu(State & st, Npu & npu, const int32_t * add, int count, std:
     if (next_run(st.images, st.pos, n).to != n || next_run(st.images, st.pos, n).image) throw std::runtime_error("the NPU reads text only");
     std::vector<int32_t> pos(n);
     for (int i = 0; i < n; i++) pos[i] = st.place(i).t;
-    const std::vector<uint8_t> rest = npu.prefill(
-        all.data(), n, hidden, st.pos,
-        [&](int a, int b) {
-            std::vector<uint8_t> s;
-            on_cpu([&] { s = export_llama(st, a, b); });
-            return s;
-        },
-        [&](const KvRows & r) {
-            if (progress) progress(r.to);
-            take_rows(st, r, n);
-        },
-        pos.data());
-    finish_llama(st, rest, all.data(), n);
+    const auto ik = std::to_array(st.ik);   // 直近の検索キーの輪だけは、今の会話の分を上書きする。失敗したら戻す
+    try {
+        const std::vector<uint8_t> rest = npu.prefill(
+            all.data(), n, hidden, st.pos,
+            [&](int a, int b) {
+                std::vector<uint8_t> s;
+                on_cpu([&] { s = export_llama(st, a, b); });
+                return s;
+            },
+            [&](const KvRows & r) {
+                if (progress) progress(r.to);
+                take_rows(st, r, n);
+            },
+            pos.data());
+        finish_llama(st, rest, all.data(), n);
+    } catch (...) {
+        std::copy(ik.begin(), ik.end(), st.ik);
+        throw;
+    }
     on_cpu([&] { advance(st, all.data(), n); });   // 番号の列は、この間も他の要求が会話を選ぶために読んでいる
 }
 

@@ -3,7 +3,9 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <arm_neon.h>
 #include <arm_acle.h>
@@ -35,8 +37,12 @@ public:
         left_.store(size() - 1, std::memory_order_relaxed);
         wake(0);
         if (wide_ && all_ > n_) wake(1);
-        f(0);
+        work(0);
         for (int s = 0; left_.load(std::memory_order_acquire) != 0; s++) relax(s);
+        if (failed_) {
+            failed_ = false;
+            std::rethrow_exception(std::exchange(error_, nullptr));
+        }
     }
     // [0,n) を chunk 個ずつ取り合う。f(開始, 終了)
     template <class F> void chunks(int n, int chunk, F && f) {
@@ -47,6 +53,13 @@ public:
     }
 
 private:
+    void work(int i) {   // 例外 (メモリ不足など) は、全員が終わってから run の呼び出し側に投げ直す
+        try {
+            fn_(ctx_, i);
+        } catch (...) {
+            if (!failed_.exchange(true)) error_ = std::current_exception();
+        }
+    }
     static void relax(int s) {
         if (s < 20000) __yield();
         else std::this_thread::yield();
@@ -86,7 +99,7 @@ private:
         for (;;) {
             seen = next(w, seen);
             if (stop_) return;
-            fn_(ctx_, i);
+            work(i);
             left_.fetch_sub(1, std::memory_order_release);
         }
     }
@@ -97,6 +110,7 @@ private:
     void * ctx_ = nullptr;
     alignas(64) std::atomic<int> left_{ 0 };
     alignas(64) std::atomic<int> next_{ 0 };
-    std::atomic<bool> stop_{ false };
+    std::atomic<bool> stop_{ false }, failed_{ false };
+    std::exception_ptr error_;
     std::vector<std::thread> th_;   // 他のメンバーがすべてできてから起動する
 };

@@ -5,12 +5,14 @@
 #include "tokenizer.hpp"
 
 namespace qwen4 {
-// max_new: 要求に max_tokens が無いときの上限 (0 = 文脈の残り全部)。mmproj: 画像用の重み。空なら画像を断る。image_max: 画像1枚の最大トークン数
-// keep_free: PC に必ず空けておくメモリ (MB)
 struct ServeOptions {
-    int port = 8080, ctx = 262144, kv = 8, slots = 4, draft = 2, npu_min = 1024, max_new = 0;
-    std::string effort = "off", mmproj;
-    int image_max = 1024, keep_free = 2048;
+    int port = 8080, ctx = 262144, kv = 8, slots = 4, draft = 2;
+    int npu_min = 1024;   // これより短い入力は CPU のほうが速い (tools/bench/turn_bench.cpp)
+    int max_new = 0;   // -n の値。要求に max_tokens が無いときの上限になる。0 なら指定なし (文脈の残り全部)
+    int image_max = 1024;   // 画像1枚の最大トークン数。計算はほぼトークン数の2乗で増える
+    int keep_free = 2048;   // PC に必ず空けておくメモリ (MB)
+    std::string effort = "off";
+    std::string mmproj;   // 画像用の重み。空なら画像を断る
 };
 // ポートを確保する。モデルを読む前に呼ぶ: 使用中なら例外になるので、2つ目のサーバーが重みを全部載せてから止まることがない。接続を受け付けるのは serve から
 void take_port(int port);

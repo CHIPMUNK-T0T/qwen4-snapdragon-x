@@ -258,9 +258,9 @@ inline std::vector<int> write_messages(const ChatFormat & f, const Tokenizer & t
     return shared;
 }
 
-// 引数の型。文字列の引数は "123" も文字列のまま渡す必要があるので、tools の定義を見る。0: 定義から分からない
-inline unsigned schema_kinds(const Json * s, const Json & root, int depth = 0) {
-    if (!s || s->kind != Json::OBJ || depth > 8) return 0;
+// 引数の型。文字列の引数は "123" も文字列のまま渡す必要があるので、tools の定義を見る。0: 定義から分からない (入り組みすぎて、left 個調べても決まらないときも)
+inline unsigned schema_kinds(const Json * s, const Json & root, int & left, int depth) {
+    if (!s || s->kind != Json::OBJ || depth > 8 || --left < 0) return 0;
     auto bit = [](Json::Kind k) { return 1u << k; };
     auto named = [&](const std::string & x) {
         return x == "string"                  ? bit(Json::STR)
@@ -271,7 +271,7 @@ inline unsigned schema_kinds(const Json * s, const Json & root, int depth = 0) {
             : x == "object"                   ? bit(Json::OBJ)
                                               : 0u;
     };
-    if (const Json * r = s->find("$ref")) return schema_kinds(root.follow(r->s), root, depth + 1);
+    if (const Json * r = s->find("$ref")) return schema_kinds(root.follow(r->s), root, left, depth + 1);
     if (const Json * x = s->find("type")) {
         if (x->kind == Json::STR) return named(x->s);
         unsigned m = 0;
@@ -288,14 +288,18 @@ inline unsigned schema_kinds(const Json * s, const Json & root, int depth = 0) {
         if (const Json * x = s->find(k)) {
             unsigned m = 0;
             for (const Json & y : x->a) {
-                const unsigned q = schema_kinds(&y, root, depth + 1);
+                const unsigned q = schema_kinds(&y, root, left, depth + 1);
                 if (!q) return 0;
                 m |= q;
             }
             return m;
         }
-    if (const Json * x = s->find("allOf"); x && x->a.size() == 1) return schema_kinds(&x->a[0], root, depth + 1);
+    if (const Json * x = s->find("allOf"); x && x->a.size() == 1) return schema_kinds(&x->a[0], root, left, depth + 1);
     return 0;
+}
+inline unsigned schema_kinds(const Json * s, const Json & root) {
+    int left = 4096;
+    return schema_kinds(s, root, left, 0);
 }
 inline Json read_value(const std::string & s, unsigned kinds) {
     Json t;
@@ -323,7 +327,7 @@ struct Fault {
     Fault() = default;
     Fault(std::string c, std::string n, std::string k, std::string w, std::string_view all, size_t byte)
         : code(std::move(c)), name(std::move(n)), key(std::move(k)), what(std::move(w)) {
-        auto inside = [&](size_t p) { return p < all.size() && ((uint8_t) all[p] & 0xC0) == 0x80; };
+        auto inside = [&](size_t p) { return p < all.size() && utf8_inside(all[p]); };
         for (size_t p = 0; p < byte; p++) at += !inside(p);
         size_t a = byte > 40 ? byte - 40 : 0, b = std::min(byte + 40, all.size());
         while (inside(a)) a++;
@@ -544,9 +548,8 @@ private:
             if (!closed)
                 // 文字の途中では切らない
                 for (size_t k = 1; k <= 3 && e >= p_ + k; k++) {
-                    const uint8_t u = (uint8_t) s_[e - k];
-                    if ((u & 0xC0) == 0x80) continue;
-                    if ((u >= 0xF0 ? 4u : u >= 0xE0 ? 3u : u >= 0xC0 ? 2u : 1u) > k) e -= k;
+                    if (utf8_inside(s_[e - k])) continue;
+                    if (utf8_length(s_[e - k]) > k) e -= k;
                     break;
                 }
             const std::string x = Json::quote(std::string_view(s_).substr(p_, e - p_));

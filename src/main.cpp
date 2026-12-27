@@ -10,7 +10,6 @@
 // 調査用の機能 (--check、--bench、--multi など) は src/probe.cpp
 #include "cli.hpp"
 #include "memory.hpp"
-#include "server.hpp"
 #include "tokenizer.hpp"
 #include "meter.hpp"
 #include <psapi.h>
@@ -70,12 +69,7 @@ static std::vector<Image> load_images(const Options & o, std::vector<int> & tok)
     Pool pool(o.threads, std::max(0, o.wide - o.threads));
     size_t at = 0;
     for (const std::string & name : o.images) {
-        FILE * f = _wfopen(fs::path(std::u8string(name.begin(), name.end())).c_str(), L"rb");
-        if (!f) throw std::runtime_error("cannot open " + name);
-        std::vector<uint8_t> file;
-        char x[65536];
-        for (size_t k; (k = fread(x, 1, sizeof x, f)) > 0;) file.insert(file.end(), x, x + k);
-        fclose(f);
+        const std::vector<uint8_t> file = read_file(std::u8string(name.begin(), name.end()));
         const Bitmap b = fit_image(decode_image(file.data(), file.size()), o.image_max);
         at = (size_t) (std::find(tok.begin() + (ptrdiff_t) at, tok.end(), IMAGE_PAD) - tok.begin());
         if (at == tok.size()) throw std::runtime_error("more images than <|image_pad|>");
@@ -130,18 +124,11 @@ static void fill_defaults(Options & o, bool long_input) {
 }
 
 static int serve(Session & s, const Tokenizer & t) {
-    ServeOptions p;
-    p.port = s.o.port;
-    p.ctx = s.o.ctx;
-    p.kv = s.o.kv;
-    p.draft = s.o.draft;
-    p.npu_min = s.o.npu_min;
-    p.max_new = s.o.max_new;
-    p.effort = s.o.effort;
-    p.image_max = s.o.image_max;
-    p.keep_free = s.o.keep_free;
-    if (fs::exists(s.o.mmproj)) p.mmproj = s.o.mmproj;
-    else fprintf(stderr, "no vision weights at %s, images are refused\n", s.o.mmproj.c_str());
+    ServeOptions p = s.o;
+    if (!fs::exists(p.mmproj)) {
+        fprintf(stderr, "no vision weights at %s, images are refused\n", p.mmproj.c_str());
+        p.mmproj.clear();
+    }
     return serve(s.m, s.npu, t, p);
 }
 

@@ -22,18 +22,31 @@ static void ok(HRESULT r, const char * what) {
     }
 }
 
+// JPEG の画素データが EOI で終わっているか。区間をたどるので、縮小版 (EXIF の中) や、後ろに付いた別のデータの印には惑わされない
+static bool jpeg_ends(const uint8_t * d, size_t size) {
+    bool pixels = false;
+    for (size_t p = 2; p + 1 < size;) {
+        const uint8_t m = d[p + 1];
+        if (d[p] != 0xFF || !m || m == 0xFF || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) {   // 画素データの中と、長さを持たない印
+            p++;
+            continue;
+        }
+        if (m == 0xD9) return pixels;
+        if (p + 3 >= size) return false;
+        pixels = pixels || m == 0xDA;
+        p += 2 + ((size_t) d[p + 2] << 8 | d[p + 3]);
+    }
+    return false;
+}
 Bitmap decode_image(const uint8_t * d, size_t size) {
     constexpr uint64_t MAX_PIXELS = 50000000;
     const bool png = size > 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8), jpg = size > 3 && !memcmp(d, "\xff\xd8\xff", 3),
                webp = size > 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4);
     if (!png && !jpg && !webp) throw std::runtime_error("unsupported image format (use PNG, JPEG or WebP)");   // 他の形式は、PC に入っている復号器に渡さない
-    // WIC は途中で切れた画像も、残りを埋めて受け入れる。終わりの印 (JPEG は最後の画素データより後の EOI) が無ければ断る
-    const std::string_view v((const char *) d, size);
+    // WIC は途中で切れた画像も、残りを埋めて受け入れる。終わりの印が無ければ断る
     uint32_t riff = 0;
     if (webp) memcpy(&riff, d + 4, 4);
-    if (png ? v.rfind("IEND") == v.npos
-            : jpg ? v.rfind("\xff\xd9") == v.npos || v.rfind("\xff\xda") == v.npos || v.rfind("\xff\xd9") < v.rfind("\xff\xda")
-                  : (uint64_t) riff + 8 > size)
+    if (png ? std::string_view((const char *) d, size).rfind("IEND") == std::string_view::npos : jpg ? !jpeg_ends(d, size) : (uint64_t) riff + 8 > size)
         throw std::runtime_error("the image is cut off");
     struct Init {
         HRESULT r = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -67,7 +80,8 @@ Bitmap decode_image(const uint8_t * d, size_t size) {
     }
     ok(f->CreateFormatConverter(&cv), "cannot convert the image");
     ok(cv->Initialize(fr.p, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom), "cannot convert the image");
-    const bool swap = turn >= 5 && turn <= 8;
+    const bool swap = turn >= 5 && turn <= 8, flip_x = turn == 2 || turn == 3 || turn == 7 || turn == 8,
+               flip_y = turn == 3 || turn == 4 || turn == 6 || turn == 7;   // 元の画像を左右、上下に裏返してから、縦と横を入れ替える
     Bitmap b;
     b.w = (int) (swap ? h : w);
     b.h = (int) (swap ? w : h);
@@ -81,32 +95,7 @@ Bitmap decode_image(const uint8_t * d, size_t size) {
         for (UINT y = y0; y < y0 + n; y++)
             for (UINT x = 0; x < w; x++) {
                 const uint8_t * p = &rows[((size_t) (y - y0) * w + x) * 4];
-                UINT X = x, Y = y;
-                switch (turn) {
-                case 2: X = w - 1 - x; break;
-                case 3:
-                    X = w - 1 - x;
-                    Y = h - 1 - y;
-                    break;
-                case 4: Y = h - 1 - y; break;
-                case 5:
-                    X = y;
-                    Y = x;
-                    break;
-                case 6:
-                    X = h - 1 - y;
-                    Y = x;
-                    break;
-                case 7:
-                    X = h - 1 - y;
-                    Y = w - 1 - x;
-                    break;
-                case 8:
-                    X = y;
-                    Y = w - 1 - x;
-                    break;
-                default: break;
-                }
+                const UINT mx = flip_x ? w - 1 - x : x, my = flip_y ? h - 1 - y : y, X = swap ? my : mx, Y = swap ? mx : my;
                 uint8_t * o = &b.px[((size_t) Y * b.w + X) * 3];
                 const int a = p[3];
                 for (int c = 0; c < 3; c++) o[c] = a == 255 ? p[2 - c] : (uint8_t) ((p[2 - c] * a + 255 * (255 - a) + 127) / 255);

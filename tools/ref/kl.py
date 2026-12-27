@@ -1,12 +1,5 @@
-import sys,struct,os,numpy as np
-def logits(p):
-    o=[];z=os.path.getsize(p)
-    with open(p,'rb') as f:
-        while h:=f.read(4):
-            n=f.read(struct.unpack('<I',h)[0]).decode(); ty,*ne=struct.unpack('<I4q',f.read(36)); c=ne[0]*ne[1]*ne[2]*ne[3]
-            if n=='result_output': o.append(np.fromfile(f,'<f4',c).reshape(-1,ne[0]))
-            else: f.seek(c*4,1)
-    x=np.concatenate(o).astype('f8'); return x-np.logaddexp.reduce(x,axis=1,keepdims=True)
+import os,sys,numpy as np
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); import dump; logits=dump.logits
 tok=[int(t) for t in open(sys.argv[1]).read().replace(',',' ').replace('[',' ').replace(']',' ').split()]; a0=int(sys.argv[2])
 R=logits(sys.argv[3]); K={}
 for p in sys.argv[3:]:

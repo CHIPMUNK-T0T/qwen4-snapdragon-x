@@ -22,9 +22,9 @@ std::vector<int> read_tokens(const std::string & path) {
     fclose(f);
     return t;
 }
-std::vector<uint8_t> read_file(const std::string & path) {
-    FILE * f = fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("cannot open " + path);
+std::vector<uint8_t> read_file(const std::filesystem::path & path) {
+    FILE * f = _wfopen(path.c_str(), L"rb");
+    if (!f) throw std::runtime_error("cannot open " + utf8(path.c_str()));
     std::vector<uint8_t> b;
     char x[65536];
     for (size_t k; (k = fread(x, 1, sizeof x, f)) > 0;) b.insert(b.end(), x, x + k);

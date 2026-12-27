@@ -24,13 +24,14 @@ constexpr size_t FIXED = (35 << 20) / 4;
 static void grow(State & st) {   // 4,096 トークンごとに増やす
     if (!budget) return;
     const size_t n = ((size_t) st.pos + 4095) / 4096 * 4096 * (State::token_bytes(8) / 4);
-    if (n <= st.ip[3].size()) return;
-    st.ip[3].reserve(n);
-    st.ip[3].resize(n);
+    if (n <= st.ik[3].size()) return;
+    st.ik[3].reserve(n);
+    st.ik[3].resize(n);
 }
 State::State(int n, int) : n_ctx(n) {
-    if (budget) ip[7].resize(FIXED);
+    if (budget) ik[7].resize(FIXED);
 }
+void State::room(int) {}
 Mark::Mark(const State & c) : pos(c.pos), mtp_pos(0), mtp_from(0), h_ok(false) {
     if (budget) h.resize(FIXED);
 }
@@ -38,7 +39,7 @@ void Mark::restore(State & st) const {
     st.pos = pos;
     st.tokens.resize((size_t) pos);
 }
-Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens.begin() + st.pos) { ip[3].assign(st.ip[3].begin(), st.ip[3].end()); }
+Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens.begin() + st.pos) { ip[3].assign(st.ik[3].begin(), st.ik[3].end()); }
 void Prefix::load(State & st) const {
     st.tokens = tokens;
     st.pos = mark.pos;

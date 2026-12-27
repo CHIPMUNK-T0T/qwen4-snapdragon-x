@@ -81,36 +81,14 @@ void Model::bple(const Span * sp, int ns, int T) {
     float *emb = b_.a.data(), *key = b_.b.data(), *val = b_.c.data(), *now = b_.d.data();
     bprep(bi_, emb, N, N, T, { ple_key_.type, ple_val_.type }, [&](int t) {
         const Span & q = sp[own_[t]];
-        const State & st = *q.st;
-        int64_t ctx[PLE_NGRAM] = { q.tok[t - q.at] };
-        bool cut = false;
-        const int pos = st.pos + t - q.at;
-        for (int s = 1; s < PLE_NGRAM; s++) {
-            int64_t u = pos - s >= 0 ? st.tokens[pos - s] : -1;
-            cut = cut || u < 0 || u == eos_;
-            ctx[s] = cut ? eos_ : u;
-        }
-        for (int n = 2, h = 0; n <= PLE_NGRAM; n++) {
-            uint64_t mixed = 0;
-            for (int j = 0; j < n; j++) mixed ^= (uint64_t) ctx[j] * (uint64_t) mult_[j];
-            for (int g = 0; g < PLE_HEADS / (PLE_NGRAM - 1); g++, h++)
-                decode_row(table_.type, table_.data + row_bytes(table_.type, PLE_DIM) * (mixed % (uint64_t) size_[h] + off_[h]),
-                    emb + (size_t) t * N + h * PLE_DIM, PLE_DIM);
-        }
+        ngram(*q.st, q.p0 + t - q.at, emb + (size_t) t * N);
     });
     bmul({ { ple_key_, &bi_, key, HCD }, { ple_val_, &bi_, val, D } });
     pool_.chunks(T, 1, [&](int a, int b) {
         for (int t = a; t < b; t++)
-            for (int s = 0; s < HC; s++) {   // key の置き場所に gated を上書きする
-                float q[D], *k = key + ((size_t) t * HC + s) * D;
-                rms_norm(k, ple_nk_ + s * D, k, D);
-                rms_norm(&b_.res[((size_t) t * HC + s) * D], ple_nq_ + s * D, q, D);
-                const float dot = dot_f32(k, q, D) / std::sqrt((float) D), m = std::sqrt(std::max(std::fabs(dot), 1e-6f)),
-                            g = sigmoid(dot > 0 ? m
-                                    : dot < 0   ? -m
-                                                : 0);
-                for (int i = 0; i < D; i++) k[i] = val[(size_t) t * D + i] * g;
-                rms_norm(k, ple_nc_ + s * D, now + ((size_t) t * HC + s) * D, D);
+            for (int s = 0; s < HC; s++) {
+                const size_t at = ((size_t) t * HC + s) * D;
+                ple_gate(s, &b_.res[at], val + (size_t) t * D, key + at, now + at);
             }
     });
     auto hist = [&](const Span & q, int t) -> const float * {
@@ -123,10 +101,7 @@ void Model::bple(const Span * sp, int ns, int T) {
             const float *h9 = hist(q, i0 - 9), *h6 = hist(q, i0 - 6), *h3 = hist(q, i0 - 3), *h0 = hist(q, i0), *g = key + (size_t) t * HCD;
             float *r = &b_.res[(size_t) t * HCD], add[4];
             for (int i = 0; i < HCD; i += 4) {
-                const float32x4x4_t w = vld4q_f32(&ple_w_[i * PLE_CONV]);
-                vst1q_f32(add,
-                    vsilu(vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(w.val[0], vld1q_f32(h9 + i)), w.val[1], vld1q_f32(h6 + i)), w.val[2], vld1q_f32(h3 + i)),
-                        w.val[3], vld1q_f32(h0 + i))));
+                vst1q_f32(add, conv4(&ple_w_[i * PLE_CONV], h9 + i, h6 + i, h3 + i, h0 + i));
                 for (int j = 0; j < 4; j++) r[i + j] += g[i + j] + add[j];
             }
         }
@@ -173,13 +148,7 @@ void Model::bdelta(const Span * sp, int ns, int il, int T, const float * x, floa
             auto conv = [&](int ch, float * o) {
                 for (int t = 0; t < T; t++, o += GDN_DIM) {
                     const float *h3 = hist(t - 3) + ch, *h2 = hist(t - 2) + ch, *h1 = hist(t - 1) + ch, *h0 = hist(t) + ch;
-                    for (int i = 0; i < GDN_DIM; i += 4) {
-                        const float32x4x4_t w = vld4q_f32(l.conv + (ch + i) * GDN_CONV);
-                        vst1q_f32(o + i,
-                            vsilu(vfmaq_f32(
-                                vfmaq_f32(vfmaq_f32(vmulq_f32(w.val[0], vld1q_f32(h3 + i)), w.val[1], vld1q_f32(h2 + i)), w.val[2], vld1q_f32(h1 + i)),
-                                w.val[3], vld1q_f32(h0 + i))));
-                    }
+                    for (int i = 0; i < GDN_DIM; i += 4) vst1q_f32(o + i, conv4(l.conv + (ch + i) * GDN_CONV, h3 + i, h2 + i, h1 + i, h0 + i));
                 }
             };
             auto unit = [&](float16_t * o) {
@@ -218,9 +187,8 @@ void Model::bdelta(const Span * sp, int ns, int il, int T, const float * x, floa
                     }
                     for (int t = 0; t < T; t++) {
                         float * p = o + (size_t) t * GDN_VAL;
-                        const float * z = qkvz + t * W + GDN_CH + v * GDN_DIM;
                         rms_norm(p, l.gnorm, p, GDN_DIM);
-                        for (int j = 0; j < GDN_DIM; j += 4) vst1q_f32(p + j, vmulq_f32(vld1q_f32(p + j), vsigmoid(vld1q_f32(z + j))));
+                        gate(p, qkvz + t * W + GDN_CH + v * GDN_DIM, GDN_DIM);
                     }
                 }
             }
@@ -268,20 +236,9 @@ void Model::battn(const Span * sp, int ns, int il, int T, const float * x, float
             State & st = *q.st;
             const int pos = q.p0 + t - q.at;
             const Pos at3 = st.place(pos);
-            float *IP = st.ip[il].data(), *k = K + (size_t) t * KVD;
-            for (int h = 0; h < KV_HEADS; h++) {
-                rms_norm(k + h * HEAD_DIM, l.kn, k + h * HEAD_DIM, HEAD_DIM);
-                rope(k + h * HEAD_DIM, at3);
-                kv_put(st.k[il].bits, k + h * HEAD_DIM, st.k[il].at(h, pos));
-                kv_put(st.v[il].bits, V + (size_t) t * KVD + h * HEAD_DIM, st.v[il].at(h, pos));
-            }
-            if ((pos + 1) % POOL == 0) {
-                float mean[IDX_DIM] = {}, *dst = IP + (size_t) (pos / POOL) * IDX_DIM;
-                for (int u = 0; u < POOL; u++)
-                    for (int i = 0; i < IDX_DIM; i++) mean[i] += raw(q, pos - u)[i] / POOL;
-                rms_norm(mean, l.ikn, dst, IDX_DIM);
-                rope(dst, st.place(pos - POOL + 1));
-            }
+            put_kv(st, il, pos, at3, K + (size_t) t * KVD, V + (size_t) t * KVD);
+            if ((pos + 1) % POOL == 0)
+                block_key([&](int u) { return raw(q, pos - u); }, l.ikn, st.place(pos - POOL + 1), &st.ip[il][(size_t) (pos / POOL) * IDX_DIM]);
             if (blocks(t))
                 for (int h = 0; h < IDX_HEADS; h++) {
                     float * iq = iqs + (size_t) t * IQ + h * IDX_DIM;
@@ -323,19 +280,10 @@ void Model::battn(const Span * sp, int ns, int il, int T, const float * x, float
     });
     // トークンとヘッドの組で分ける。検証 (数トークン) や1トークンでも全スレッドが働く。トークンが多いときは1トークンずつ受け持つ
     pool_.chunks(T * HEADS, T < 32 ? 1 : HEADS, [&](int a, int b) {
-        thread_local std::vector<float> w;
         for (int i = a; i < b; i++) {
             const int t = i / HEADS, h = i % HEADS;
-            const Span & sq = sp[own_[t]];
-            const State & st = *sq.st;
-            const int pos = sq.p0 + t - sq.at;
-            const std::vector<int> & cells = cells_[t];
-            const float * g = qg + (size_t) t * QG + h * 2 * HEAD_DIM;
-            float q[HEAD_DIM], *out = os + (size_t) t * O + h * HEAD_DIM;
-            rms_norm(g, l.qn, q, HEAD_DIM);
-            rope(q, st.place(pos));
-            attend(st.k[il], st.v[il], h / (HEADS / KV_HEADS), cells.data(), (int) cells.size(), q, out, w);
-            for (int j = 0; j < HEAD_DIM; j += 4) vst1q_f32(out + j, vmulq_f32(vld1q_f32(out + j), vsigmoid(vld1q_f32(g + HEAD_DIM + j))));
+            const Span & q = sp[own_[t]];
+            head(*q.st, il, h, q.st->place(q.p0 + t - q.at), cells_[t], qg + (size_t) t * QG, os + (size_t) t * O + h * HEAD_DIM);
         }
     });
     for (int i = 0; i < ns; i++) {
@@ -359,20 +307,8 @@ void Model::bmoe(int il, int T, const float * x, float * y) {
     bmul({ { l.router, &bi_, b_.b.data(), N_EXPERT } });
     pool_.chunks(T, 4, [&](int a, int b) {
         for (int t = a; t < b; t++) {
-            const float *xt = x + (size_t) t * D, *p = &b_.b[(size_t) t * N_EXPERT];
-            float mx = -INFINITY, sum = 0, *wt = w + (size_t) t * N;
-            int e[N_EXPERT];
-            for (int i = 0; i < N_EXPERT; i++) {
-                mx = std::max(mx, p[i]);
-                e[i] = i;
-            }
-            std::partial_sort(e, e + N_USED, e + N_EXPERT, [&](int i, int j) { return p[i] > p[j]; });
-            for (int i = 0; i < N_USED; i++) {
-                sum += wt[i] = std::exp(p[e[i]] - mx);
-                id[t * N + i] = e[i];
-            }
-            for (int i = 0; i < N_USED; i++) wt[i] /= sum;
-            wt[N_USED] = sigmoid(dot_f32(l.srouter, xt, D));
+            route(&b_.b[(size_t) t * N_EXPERT], id + t * N, w + t * N);
+            w[t * N + N_USED] = sigmoid(dot_f32(l.srouter, x + (size_t) t * D, D));
             id[t * N + N_USED] = N_EXPERT;   // 最後は共有 Expert
         }
     });
@@ -412,9 +348,8 @@ void Model::bmoe(int il, int T, const float * x, float * y) {
             mul_tile(mu, 0, mu.groups(), in.view(), u.data(), FF);
             mid.size(FF, k.n);
             for (int i = 0; i < k.n; i++) {
-                float *s = &g[(size_t) i * FF], *r = &u[(size_t) i * FF];
-                for (int j = 0; j < FF; j += 4) vst1q_f32(s + j, vmulq_f32(vsilu(vld1q_f32(s + j)), vld1q_f32(r + j)));
-                mid.in[i].set(s, FF);
+                glu(&g[(size_t) i * FF], &u[(size_t) i * FF], FF);
+                mid.in[i].set(&g[(size_t) i * FF], FF);
                 mid.in[i].prepare(md.type);
             }
             for (int i = 0; i < k.n; i += 2) mid.pair(i, md.type);

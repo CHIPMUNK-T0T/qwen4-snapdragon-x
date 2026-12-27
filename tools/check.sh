@@ -12,7 +12,7 @@
 #   stop            サーバーの二重起動と終了 (約20秒)
 #   speed <版>      生成の速さを、前の版と交互に測る (約3分。他の作業が無いときに)
 cd "$(dirname "$0")/.."; X=build/release/qwen4.exe; M=models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf; G=models/qwen4-ggml-org/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf; E=results/engine; P=results/mtp/prompts; T=results/check; mkdir -p $T; bad=0
-PY="uv run --no-project --python cpython-3.12-windows-aarch64 --with openai --with jsonschema --with pillow python -X utf8"
+PY="uv run --no-project --python cpython-3.12-windows-aarch64 --with openai --with jsonschema --with pillow --with numpy python -X utf8"
 # モデルは1つ18〜22GB。2つ載せるとメモリが尽きるので、モデルを使う試験は1つずつ順番に行う。持ち主が消えていたら引き取る
 L=build/.model.lock; server=
 [ -d build/release ] || { echo "build first: cmake --build --preset release"; exit 1; }
@@ -41,6 +41,7 @@ unit)
   build/release/kernel_test.exe > $T/kernel.txt 2>&1 & a=$!; build/release/call_test.exe > $T/call.txt 2>&1 & b=$!; build/release/grammar_test.exe $G $T/grammar.jsonl > $T/grammar.txt 2>&1 & c=$!
   wait $a; result $? "kernel_test: $(grep -c '^ok' $T/kernel.txt) ok"; wait $b; result $? call_test; wait $c; result $? "grammar_test: $(tail -1 $T/grammar.txt)"
   $PY tests/grammar_check.py $T/grammar.jsonl > $T/grammar-check.txt 2>&1; result $? "grammar_check: $(tail -1 $T/grammar-check.txt)"; rm -f $T/grammar.jsonl
+  $PY tests/image_check.py $T > $T/image-check.txt 2>&1; result $? "image_check: $(grep -c '^ok' $T/image-check.txt) ok"
   for o in '-t 0' '--kv 5' '--mtp 8' '--ctx 256K' '--check yes'; do timeout 5 $X none.gguf --serve 8110 $o 2>&1 | grep -q "^error: ${o% *} must be"; result $? "refuses $o"; done
   fake 8107 fake; server=fake; api 8107 calls; kill $f; fake 8108 fake-memory 20 900; api 8108 memory; server=; kill $f;;
 step) turn; exact step $E/p300.tok --check 1; exact step-mtp $E/p300.tok --check 1 --mtp 2; exact step-image -p '色は?' --image results/vision/shapes.png,results/vision/text.png --check 1 --mtp 2 --npu off;;
@@ -49,7 +50,8 @@ multi) turn; "$X" $M $E/p300.tok,$E/p512.tok,$P/ja1.tok,$P/code.tok -n 32 --mult
 same) turn; a=$T/old.dump; b=$T/new.dump; rm -f $a $b; dump() { $1/qwen4.exe $M $E/p300.tok --dump $2 --dump-from 280 --mtp 0 -n 2 > /dev/null 2>&1; }; dump "$1" $a && dump build/release $b && [ -s $a ] && cmp $a $b; result $? "layers and logits equal $1 ($(stat -c %s $a) bytes)"; rm -f $a $b;;
 cpu) serve cpu 8105 --npu off; [ $# = 0 ] && set -- basic http image combo json tools exact slots share mix agent team; api 8105 "$@";;
 npu) serve npu 8106; [ $# = 0 ] && set -- basic http image combo json tools share both long agent; api 8106 "$@"; $PY tools/api/policy.py 8106; r=$?; p=$(grep '^slot' results/api/npu.log | tail -4 | awk '{ printf "%d", !/ 0 of them on the NPU/ }'); [ $r = 0 ] && [ "$p" = 0110 ]; result $? "NPU reads 1,200 tokens, and 600 while another is written ($p)"; ! grep -i 'NPU failed' results/api/npu.log; result $? "no NPU failure";;
-deep) serve deep 8109; $PY tools/api/test_deep.py 8109 "$(go env GOROOT)/src" ${1:-250000} ${2:-45} deep${1:-250000} 2>&1 | tee $T/deep.txt; tail -1 $T/deep.txt | grep -q '^all passed'; result $? "deep ${1:-250000}";;
+deep) serve deep 8109; $PY tools/api/test_deep.py 8109 "$(go env GOROOT)/src" ${1:-250000} ${2:-45} deep${1:-250000} 2>&1 | tee $T/deep.txt; tail -1 $T/deep.txt | grep -q '^all passed'; result $? "deep ${1:-250000}"
+  set -- $(sed -n 's/.* kept, \([0-9]*\) read in [0-9.]* s, \([0-9]*\) of them on the NPU.*/\1 \2/p' results/api/deep.log | sort -n | tail -1); [ $((${2:-0} * 10)) -ge $((${1:-1} * 9)) ]; result $? "the NPU read ${2:-0} of the ${1:-0} tokens"; ! grep 'NPU failed\|no room for the NPU' results/api/deep.log; result $? "the NPU always had room";;
 handoff) turn; N="--npu third_party/geniex-v0.14.0/sdk/sdk-windows-arm64/lib/llama_cpp"; "$X" $M $E/p2048.tok $N --npu-check 1537 > $T/npu-check.txt 2>&1; result $? "state from the NPU: $(grep -c 'same\|: 0 bytes differ' $T/npu-check.txt) of 3 the same"; "$X" $M $E/p2048.tok $N --both 256 > $T/npu-both.txt 2>&1; result $? "$(grep '^alone' $T/npu-both.txt)";;
 stop) turn; $PY tools/api/test_stop.py; result $? stop;;
 speed) turn; n=0; for x in "$1" build/release build/release "$1"; do n=$((n + 1)); $x/qwen4.exe $M $P/ja1.tok,$P/en1.tok,$P/code.tok -n 96 --mtp-bench 0,2 > $T/speed$n.txt 2> $T/speed$n.err; echo "== $x"; speeds $n; done;;

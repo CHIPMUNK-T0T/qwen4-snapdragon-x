@@ -27,6 +27,44 @@ inline void rope(float * x, const Pos & p) {
         x[i + ROT / 2] = a * s + b * c;
     }
 }
+// x *= sigmoid(z)
+inline void gate(float * x, const float * z, int n) {
+    for (int i = 0; i < n; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vsigmoid(vld1q_f32(z + i))));
+}
+// x = silu(x) * y
+inline void glu(float * x, const float * y, int n) {
+    for (int i = 0; i < n; i += 4) vst1q_f32(x + i, vmulq_f32(vsilu(vld1q_f32(x + i)), vld1q_f32(y + i)));
+}
+// 4点の畳み込みと SiLU を4次元分。w [4次元][4点]、a が一番古く、d が今
+inline float32x4_t conv4(const float * w, const float * a, const float * b, const float * c, const float * d) {
+    const float32x4x4_t k = vld4q_f32(w);
+    return vsilu(vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(k.val[0], vld1q_f32(a)), k.val[1], vld1q_f32(b)), k.val[2], vld1q_f32(c)), k.val[3], vld1q_f32(d)));
+}
+// 点数 p から、使う Expert の番号と重み。上位 N_USED 個で割り直すので、全体の softmax は要らない
+inline void route(const float * p, int * id, float * w) {
+    float mx = -INFINITY, sum = 0;
+    int e[N_EXPERT];
+    for (int i = 0; i < N_EXPERT; i++) {
+        mx = std::max(mx, p[i]);
+        e[i] = i;
+    }
+    std::partial_sort(e, e + N_USED, e + N_EXPERT, [&](int a, int b) { return p[a] > p[b]; });
+    for (int i = 0; i < N_USED; i++) {
+        id[i] = e[i];
+        sum += w[i] = std::exp(p[e[i]] - mx);
+    }
+    for (int i = 0; i < N_USED; i++) w[i] /= sum;
+}
+// 4トークンの塊の検索キー dst。raw(t): 塊の終わりから t 個前のトークンの値。回転は、塊の先頭の列の位置 p で行う
+template <class F> inline void block_key(F && raw, const float * w, const Pos & p, float * dst) {
+    float mean[IDX_DIM] = {};
+    for (int t = 0; t < POOL; t++) {
+        const float * x = raw(t);
+        for (int i = 0; i < IDX_DIM; i++) mean[i] += x[i] / POOL;
+    }
+    rms_norm(mean, w, dst, IDX_DIM);
+    rope(dst, p);
+}
 // 検索キーの採点。問い合わせ q [IDX_HEADS][IDX_DIM] と、塊 n 個のキーの内積から、負を 0 にして足す。2塊ずつ計算する。足す順は dot_f32 と同じ
 template <int N> inline void score_keys(const float * q, const float * key, float * s) {
     const float32x4_t zero = vdupq_n_f32(0);

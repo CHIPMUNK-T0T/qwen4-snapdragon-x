@@ -1,11 +1,14 @@
 // pack.hpp の計算を、照合済みの1行ずつの計算 (quant.hpp) と標準の数学関数に対して確かめる
 #include "../src/kv.hpp"
 #include "../src/pack.hpp"
+#include "../src/pool.hpp"
 #include "../src/ops.hpp"
 #include "../src/sampler.hpp"
 #include "../src/json.hpp"
 #include <algorithm>
 #include <numeric>
+#include <optional>
+#include <psapi.h>
 using namespace qwen4;
 #include <cstdio>
 #include <random>
@@ -121,6 +124,35 @@ static bool tile_batch_test(Type type, int n, int T) {
     if (!ok || T == 40) printf("%s NPU layout batch %s n %d T %d bit-exact\n", ok ? "ok  " : "FAIL", type == Q8_T ? "8bit" : "4bit", n, T);
     return ok;
 }
+// 256K の長さで作っても、伸ばした分しかコミットが減らず、伸ばしても前の行が残り、新しい行は 0 で始まるか
+static bool kv_room_test() {
+    auto used = [] {
+        PROCESS_MEMORY_COUNTERS_EX p{};
+        p.cb = sizeof p;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &p, sizeof p);
+        return (double) p.PrivateUsage / (1 << 20);
+    };
+    const double a = used();
+    KvCache K;
+    K.init(8, 2, 1 << 18);
+    const double b = used();
+    K.room(0, 4096);
+    const double c = used();
+    for (int h = 0; h < 2; h++) memset(K.at(h, 0), 7, K.row * 4096);
+    K.room(4096, 8192);
+    bool ok = b - a < 1 && c - b > 2 && c - b < 3;
+    for (int h = 0; h < 2; h++)
+        for (int i = 0; i < 8192; i++)
+            for (size_t j = 0; j < K.row; j++) ok &= K.at(h, i)[j] == (i < 4096 ? 7 : 0);
+    bool threw = false;
+    try {
+        Lazy<uint8_t> x(1 << 16);
+        x.commit(0, 1 << 30);   // 取った番地の外
+    } catch (const std::bad_alloc &) { threw = true; }
+    ok &= threw;
+    printf("%s kv room: 256K rows take %.1f MB, 4,096 of them %.1f MB\n", ok ? "ok  " : "FAIL", b - a, c - b);
+    return ok;
+}
 // KV キャッシュの1ヘッド分の計算を、展開した値で素直に計算した結果と比べる
 static bool kv_test(int bits, int n) {
     std::mt19937 rng(3);
@@ -128,6 +160,8 @@ static bool kv_test(int bits, int n) {
     KvCache K, V;
     K.init(bits, 2, n + 3);
     V.init(bits, 2, n + 3);
+    K.room(0, n + 3);
+    V.room(0, n + 3);
     std::vector<float> k((size_t) n * KV_DIM), v(k.size());
     std::vector<int> cells(n);
     double eq = 0, sq = 0;
@@ -333,6 +367,28 @@ static bool top_test(int n, bool ties) {
     printf("%s top blocks of %d%s\n", ok ? "ok  " : "FAIL", n, ties ? " with ties" : "");
     return ok;
 }
+// 計算中の例外が呼び出し側に届き、その後も使えるか
+static bool pool_test() {
+    Pool pool(4, 2);
+    bool ok = true;
+    for (int i = 0; i < 200; i++) {
+        std::optional<Pool::Wide> wide;
+        if (i & 1) wide.emplace(pool);
+        std::atomic<int> sum{ 0 };
+        int caught = 0;
+        try {
+            pool.chunks(100, 1, [&](int a, int) {
+                if (a % 30 == i % 30) throw std::runtime_error("x");
+                sum += a;
+            });
+        } catch (const std::runtime_error &) { caught++; }
+        sum = 0;
+        pool.chunks(100, 1, [&](int a, int) { sum += a; });
+        ok = ok && caught == 1 && sum == 4950;
+    }
+    printf("%s an exception in a worker reaches the caller\n", ok ? "ok  " : "FAIL");
+    return ok;
+}
 int main() {
     std::mt19937 rng(1);
     std::normal_distribution<float> nd;
@@ -427,6 +483,7 @@ int main() {
             for (int T : { 1, 2, 3, 7, 40 }) fail += !tile_batch_test(t, n, T);
     for (int bits : { 16, 8, 4 })
         for (int n : { 1, 67, 2048 }) fail += !kv_test(bits, n);
+    fail += !kv_room_test();
     for (float dm : { -1e-1f, -1e-2f, -1e-3f, -1e-4f, -1e-5f })
         for (int n : { 2000, 20000 })
             for (float beta : { 0.5f, 0.01f }) fail += !gdn_test(dm, n, beta);
@@ -439,5 +496,6 @@ int main() {
         for (auto [k, p] : { std::pair{ 20, 0.95f }, std::pair{ 0, 0.9f }, std::pair{ 0, 1.0f }, std::pair{ 50, 1.0f }, std::pair{ 0, 0.3f } })
             fail += sampler_test(temp, k, p);
     fail += json_test();
+    fail += !pool_test();
     return fail != 0;
 }

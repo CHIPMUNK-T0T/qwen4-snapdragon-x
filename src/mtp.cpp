@@ -59,18 +59,17 @@ void Model::sort_vocab(const std::string & path) {
     }
     sect_[KINDS] = N_VOCAB;   // 境目は4行の組に合わせる
 }
-void Model::unembed(std::initializer_list<BJob> jobs, int T) {
-    if (perm_.empty()) {
-        bmul(jobs);
-        return;
-    }
-    const BJob & j = *jobs.begin();
+// 出力層の積の置き場所。行を種類順に並べたときは raw_ に受けて、by_id で語の番号順に直す
+float * Model::raw_out(float * lg, int T) {
+    if (perm_.empty()) return lg;
     raw_.resize(std::max(raw_.size(), (size_t) T * N_VOCAB));
-    bmul({ { j.a, j.x, raw_.data(), N_VOCAB } });
+    return raw_.data();
+}
+void Model::by_id(float * lg, int T) {
     pool_.chunks(T * 32, 1, [&](int a, int b) {
         for (int i = a; i < b; i++) {
             const float * r = &raw_[(size_t) (i / 32) * N_VOCAB];
-            float * o = j.y + (size_t) (i / 32) * j.ld;
+            float * o = lg + (size_t) (i / 32) * N_VOCAB;
             for (int k = i % 32 * (N_VOCAB / 32), e = k + N_VOCAB / 32; k < e; k++) o[perm_[k]] = r[k];
         }
     });
@@ -78,15 +77,8 @@ void Model::unembed(std::initializer_list<BJob> jobs, int T) {
 void Model::unembed(const float * x, float * lg) {
     in_.set(x, D);
     in_.prepare(output_.type);
-    if (perm_.empty()) {
-        mul({ { output_, &in_, lg } });
-        return;
-    }
-    raw_.resize(std::max(raw_.size(), (size_t) N_VOCAB));
-    mul({ { output_, &in_, raw_.data() } });
-    pool_.chunks(32, 1, [&](int a, int b) {
-        for (int k = a * (N_VOCAB / 32); k < b * (N_VOCAB / 32); k++) lg[perm_[k]] = raw_[k];
-    });
+    mul({ { output_, &in_, raw_out(lg, 1) } });
+    if (!perm_.empty()) by_id(lg, 1);
 }
 // 直前の mtp の残差 (会話ごとに1本) から、次の語を1つずつ予想する
 void Model::guess(const State * const * st, int n, int * out) {
@@ -108,32 +100,29 @@ void Model::guess(const State * const * st, int n, int * out) {
     prof.draft = true;
     gx_.resize((size_t) n * D);
     raw_.resize(std::max(raw_.size(), (size_t) n * N_VOCAB));
-    BJob jobs[KINDS];
     int m = 0;
+    auto part = [&](auto * jobs, auto * x, auto... ld) {   // 出力層のうち、候補になる種類の行だけの積
+        for (int k = 0; k < KINDS; k++)
+            if (any[k]) {
+                Mat a = output_;
+                a.p += a.stride * (sect_[k] / 4);
+                a.m = sect_[k + 1] - sect_[k];
+                jobs[m++] = { a, x, &raw_[sect_[k]], ld... };
+            }
+    };
     if (n == 1) {
         hc_mix(mhead_, mh_.data(), gx_.data(), nullptr);
         in_.set(gx_.data(), D);
         in_.prepare(output_.type);
-        Job one[KINDS];
-        for (int k = 0; k < KINDS; k++)
-            if (any[k]) {
-                Mat a = output_;
-                a.p += a.stride * (sect_[k] / 4);
-                a.m = sect_[k + 1] - sect_[k];
-                one[m++] = { a, &in_, &raw_[sect_[k]] };
-            }
-        mul(one, m);
+        Job jobs[KINDS];
+        part(jobs, &in_);
+        mul(jobs, m);
     } else {
         bsize(n);
         bhc(mhead_, n, mh_.data(), gx_.data(), nullptr);
         bprep(bi_, gx_.data(), D, D, n, { output_.type }, [](int) {});
-        for (int k = 0; k < KINDS; k++)
-            if (any[k]) {
-                Mat a = output_;
-                a.p += a.stride * (sect_[k] / 4);
-                a.m = sect_[k + 1] - sect_[k];
-                jobs[m++] = { a, &bi_, &raw_[sect_[k]], N_VOCAB };
-            }
+        BJob jobs[KINDS];
+        part(jobs, &bi_, (size_t) N_VOCAB);
         bmul(jobs, m);
     }
     for (int j = 0; j < n; j++) {
@@ -156,7 +145,8 @@ const float * Model::bhead(const Hc & h, const float * res, int T) {
     float * x = b_.x.data();
     bhc(h, T, res, x, nullptr);
     bprep(bi_, x, D, D, T, { output_.type }, [](int) {});
-    unembed({ { output_, &bi_, lgs_.data(), N_VOCAB } }, T);
+    bmul({ { output_, &bi_, raw_out(lgs_.data(), T), N_VOCAB } });
+    if (!perm_.empty()) by_id(lgs_.data(), T);
     prof.mark(Prof::HEAD);
     return lgs_.data();
 }
@@ -175,7 +165,7 @@ void Model::mtp(Span * sp, int ns, const float * h) {
     if (!mtp_on_) throw std::runtime_error("no MTP weights loaded");
     const int T = rows(sp, ns);
     for (int i = 0; i < ns; i++) {
-        const State & st = *sp[i].st;
+        State & st = *sp[i].st;
         if (st.mtp_pos + sp[i].T > st.n_ctx) throw std::runtime_error("context is full");
         sp[i].p0 = st.mtp_pos;
         sp[i].from = st.mtp_from;

@@ -26,7 +26,7 @@ public:
                     hold = k;
                     break;
                 }
-        while (hold && hold < held_.size() && ((uint8_t) held_[held_.size() - hold] & 0xC0) == 0x80) hold++;   // 文字の途中では切らない
+        while (hold && hold < held_.size() && utf8_inside(held_[held_.size() - hold])) hold++;   // 文字の途中では切らない
         std::string r = held_.substr(0, held_.size() - hold);
         held_.erase(0, r.size());
         return r;

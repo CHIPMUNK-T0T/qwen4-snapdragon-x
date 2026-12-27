@@ -44,7 +44,7 @@ int main(int argc, char ** argv) try {
             for (size_t i = 1; i < f.size(); i++) {
                 const std::string x = f[i].substr(1);
                 const size_t a = x.find('\1');
-                if (f[i][0] == 'a') c.past(x.substr(0, a), x.substr(a + 1), v);
+                if (f[i][0] == 'a') c.past(x.substr(0, a), { x.substr(a + 1) }, {}, v);
                 else c.turn(f[i][0] == 's' ? "system" : "user", x.substr(a + 1), v);
             }
             c.reply(v);

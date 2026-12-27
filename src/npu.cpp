@@ -1,12 +1,12 @@
 #include "npu.hpp"
 #include "memory.hpp"
+#include "prof.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +21,6 @@
 namespace qwen4 {
 namespace {
 constexpr int UBATCH = 512;   // 2048 は NPU のメモリ上限で落ちる
-double since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
 constexpr int FEED = 2048;   // CPU の状態を NPU に渡すときに、一度に作る行数 (約50MB)
 // 読み込みの間、定期的にページを手放して PC の空きメモリを保つ
 struct Trimmer {
@@ -47,9 +46,8 @@ void log_errors(ggml_log_level level, const char * text, void *) {
 #define LLAMA_FNS(X) \
     X(llama_log_set) X(llama_backend_init) X(llama_model_default_params) X(llama_context_default_params) X(llama_model_load_from_file) \
     X(llama_model_free) X(llama_init_from_model) X(llama_free) X(llama_decode) X(llama_synchronize) X(llama_get_memory) \
-    X(llama_memory_clear) X(llama_state_seq_get_size) X(llama_state_seq_get_data) X(llama_state_seq_set_data) \
-    X(llama_state_seq_get_size_ext) X(llama_state_seq_get_data_ext) X(llama_state_seq_set_data_ext) X(llama_memory_seq_cp) \
-    X(llama_memory_seq_rm) X(llama_set_embeddings_nextn) X(llama_get_embeddings_nextn) X(llama_model_n_embd_nextn) \
+    X(llama_memory_clear) X(llama_state_seq_get_size_ext) X(llama_state_seq_get_data_ext) X(llama_state_seq_set_data_ext) \
+    X(llama_memory_seq_cp) X(llama_memory_seq_rm) X(llama_set_embeddings_nextn) X(llama_get_embeddings_nextn) X(llama_model_n_embd_nextn) \
     X(ggml_backend_load_all_from_path) X(ggml_backend_dev_count) X(ggml_backend_dev_get) X(ggml_backend_dev_name) \
     X(ggml_backend_cpu_buffer_type)
 // clang-format on
@@ -215,10 +213,10 @@ struct Npu::Impl {
             b.n_seq_id = &one[at];
             b.seq_id = &seq[at];
             b.logits = &out[at];
-            const auto t0 = std::chrono::steady_clock::now();
+            const auto t0 = Clock::now();
             if (int e = llama_decode(ctx, b)) throw std::runtime_error("NPU prefill failed (" + std::to_string(e) + ")");
             llama_synchronize(ctx);
-            steps.push_back(since(t0));
+            steps.push_back(seconds(t0));
             if (hidden) {
                 const float * h = llama_get_embeddings_nextn(ctx);
                 if (!h) throw std::runtime_error("NPU returned no hidden states");
@@ -275,24 +273,23 @@ const uint8_t * Npu::weight(const std::string & name) const {
 std::vector<uint8_t> Npu::prefill(
     const int32_t * tok, int n, std::vector<float> * hidden, int from, const Feed & feed, const Take & take, const int32_t * pos) {
     // KV と計算用のメモリは、この間だけ確保する
-    using clk = std::chrono::steady_clock;
-    auto t = clk::now();
+    auto t = Clock::now();
     feed_s = take_s = 0;
     p_->open(n, from ? 2 : 1);
-    open_s = since(t);
+    open_s = seconds(t);
     struct Close {
         Impl & p;
         ~Close() { p.close(); }
     } c{ *p_ };
     if (from) {
-        t = clk::now();
+        t = Clock::now();
         p_->put(from, feed);
-        feed_s = since(t);
+        feed_s = seconds(t);
     }
     const Take timed = [&](const KvRows & r) {
-        const auto t0 = clk::now();
+        const auto t0 = Clock::now();
         take(r);
-        take_s += since(t0);
+        take_s += seconds(t0);
     };
     p_->steps.clear();
     p_->run(tok, n, hidden, from, take ? timed : Take(), pos);

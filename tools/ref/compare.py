@@ -1,18 +1,10 @@
 """dump_ref / qwen4 --dump の途中結果を層ごとに比べる。
 使い方: compare.py <基準.bin> <比較対象.bin>...   先頭を基準に、各テンソルの相対誤差 ||a-b||/||a|| (全トークン) を出す"""
-import struct, sys, re, numpy as np
+import os, re, sys, numpy as np
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); import dump
 def load(p):
-    d, seen = {}, {}
-    with open(p, "rb") as f:
-        while (h := f.read(4)):
-            n = f.read(struct.unpack("<I", h)[0]).decode(); ty, *ne = struct.unpack("<I4q", f.read(36)); c = ne[0] * ne[1] * ne[2] * ne[3]
-            a = np.fromfile(f, "<i4" if ty else "<f4", c).astype("f4")
-            if n.startswith("l_last"): a = a.reshape(-1, 8192)
-            elif n.startswith("ple_conv_out"): a = a.reshape(-1, 8192)
-            elif n.startswith("ple_embd"): a = a.reshape(-1, 2048)
-            else: a = a.reshape(-1, ne[0])
-            d.setdefault(n, []).append(a)
-    return d
+    wide = lambda n, a: a.reshape(-1, 8192) if n.startswith(("l_last", "ple_conv_out")) else a.reshape(-1, 2048) if n.startswith("ple_embd") else a
+    return {n: [wide(n, a) for a in v] for n, v in dump.read(p).items()}
 def rows(d, n):
     """同じ名前が1回の評価で2度出るもの (hc_mixed は attention 用と MoE 用) は前者だけを使う"""
     v = d.get(n)

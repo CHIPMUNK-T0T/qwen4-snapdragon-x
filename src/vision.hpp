@@ -11,7 +11,6 @@
 
 namespace qwen4 {
 constexpr int IMAGE_MIN = 64, IMAGE_LIMIT = 16384;   // 1枚のトークン数の下限と上限 (公式の 65,536 と 16,777,216 画素)
-constexpr int IMAGE_DEFAULT = 1024;   // 1枚のトークン数の既定の上限。計算はほぼトークン数の2乗で増える
 
 // RGB、行の間に隙間なし
 struct Bitmap {

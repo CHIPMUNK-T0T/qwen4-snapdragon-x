@@ -4,6 +4,7 @@
 #pragma once
 #include "gguf.hpp"
 #include "unicode_class.hpp"
+#include "utf8.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -34,7 +35,7 @@ public:
             }
             if (type[i] != 1) continue;
             for (size_t p = 0; p < t[i].size();) {
-                const uint32_t c = next(t[i], p);
+                const uint32_t c = utf8_next(t[i], p);
                 if (c >= 512 || byte[c] < 0) throw std::runtime_error("bad token text");
                 text_[i] += (char) byte[c];
             }
@@ -48,8 +49,8 @@ public:
     void encode(std::string_view s, std::vector<int> & out) const {
         std::string clean;
         // 壊れた UTF-8 は U+FFFD に置き換える
-        if (!valid(s)) {
-            for (size_t p = 0; p < s.size();) put(next(s, p), clean);
+        if (!utf8_valid(s)) {
+            for (size_t p = 0; p < s.size();) utf8_put(utf8_next(s, p), clean);
             s = clean;
         }
         for (size_t p = 0; p < s.size();) {
@@ -85,56 +86,6 @@ private:
     std::vector<std::pair<std::string, int>> special_;
     std::unordered_map<std::string_view, int> ids_;
 
-    static uint32_t next(std::string_view s, size_t & p) {   // 1文字読む。壊れていれば1バイト進めて U+FFFD
-        const uint8_t c = (uint8_t) s[p];
-        const int n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
-        if (n == 1) {
-            p++;
-            return c;
-        }
-        if (!n || p + n > s.size()) {
-            p++;
-            return 0xFFFD;
-        }
-        uint32_t v = c & (0x7F >> n);
-        for (int i = 1; i < n; i++) {
-            const uint8_t d = (uint8_t) s[p + i];
-            if ((d & 0xC0) != 0x80) {
-                p++;
-                return 0xFFFD;
-            }
-            v = v << 6 | (d & 63);
-        }
-        if ((n == 3 && v < 0x800) || (n == 4 && (v < 0x10000 || v > 0x10FFFF)) || (v >= 0xD800 && v < 0xE000)) {
-            p++;
-            return 0xFFFD;
-        }
-        p += n;
-        return v;
-    }
-    static void put(uint32_t c, std::string & o) {
-        if (c < 0x80) o += (char) c;
-        else if (c < 0x800) {
-            o += (char) (0xC0 | c >> 6);
-            o += (char) (0x80 | (c & 63));
-        } else if (c < 0x10000) {
-            o += (char) (0xE0 | c >> 12);
-            o += (char) (0x80 | (c >> 6 & 63));
-            o += (char) (0x80 | (c & 63));
-        } else {
-            o += (char) (0xF0 | c >> 18);
-            o += (char) (0x80 | (c >> 12 & 63));
-            o += (char) (0x80 | (c >> 6 & 63));
-            o += (char) (0x80 | (c & 63));
-        }
-    }
-    static bool valid(std::string_view s) {
-        for (size_t p = 0; p < s.size();) {
-            const size_t a = p;
-            if (next(s, p) == 0xFFFD && s.substr(a, p - a) != "\xEF\xBF\xBD") return false;
-        }
-        return true;
-    }
     enum Class { OTHER, LETTER, MARK, NUMBER, SPACE, END };
     static Class cls(uint32_t c) {
         const uint32_t * e = std::end(UNICODE_RUNS);
@@ -150,7 +101,7 @@ private:
         };
         auto at = [&](size_t q) -> At {
             if (q >= s.size()) return { 0, END, q };
-            const uint32_t c = next(s, q);
+            const uint32_t c = utf8_next(s, q);
             return { c, cls(c), q };
         };
         auto word = [](Class k) { return k == LETTER || k == MARK; };
@@ -240,10 +191,11 @@ public:
         s_ += b;
         size_t p = 0;
         while (p < s_.size()) {
-            const uint8_t c = (uint8_t) s_[p];
-            const size_t n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (p + n > s_.size()) break;
-            p += n;
+            const size_t n = utf8_length(s_[p]);
+            size_t k = 1;
+            while (k < n && p + k < s_.size() && utf8_inside(s_[p + k])) k++;
+            if (k < n && p + k == s_.size()) break;
+            p += k;   // 壊れた並びは、次の文字を巻き込まずに、そこまでを渡す
         }
         std::string r = s_.substr(0, p);
         s_.erase(0, p);
@@ -289,13 +241,6 @@ public:
     void open(const char * role, std::vector<int> & o) const { t_.encode_format(std::string("<|im_start|>") + role + "\n", o); }
     void close(std::vector<int> & o) const { t_.encode_format("<|im_end|>\n", o); }
     // 履歴の返答。前後の空白は公式の実装と同じく除く
-    void past(std::string_view thought, std::string_view text, std::vector<int> & o) const {
-        think(o);
-        t_.encode(strip(thought), o);
-        t_.encode_format("</think>", o);
-        t_.encode(strip(text), o);
-        close(o);
-    }
     // calls: ツール呼び出しの中身 (<function=...> から </function> まで)
     void past(std::string_view thought, const std::vector<std::string> & parts, const std::vector<std::string> & calls, std::vector<int> & o) const {
         think(o);
@@ -336,7 +281,7 @@ public:
         }
         while (back && !s.empty()) {
             size_t p = s.size() - 1;
-            while (p && ((uint8_t) s[p] & 0xC0) == 0x80) p--;
+            while (p && utf8_inside(s[p])) p--;
             const size_t n = space(s.substr(p));
             if (!n || p + n != s.size()) break;
             s.remove_suffix(n);

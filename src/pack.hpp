@@ -125,36 +125,6 @@ inline void mul32_q8t(const uint8_t * w, const int8_t * x, const float * d, int 
     }
     for (int r = 0; r < 8; r++) vst1q_f32(y + r * 4, sum[r]);
 }
-inline void mul32_q4t(const uint8_t * w, const Input & in, float * y) {
-    const uint8x16_t lo = vdupq_n_u8(15);
-    float32x4_t sum[8];
-    for (auto & s : sum) s = vdupq_n_f32(0);
-    const int8_t * x = in.qk.data();
-    for (int k = 0; k < in.n / 32; k++, w += TILE_BYTES, x += 32) {
-        int32x4_t a[8];
-        for (auto & v : a) v = vdupq_n_s32(0);
-        const int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
-#define PLANE(p, X, L0, L1)                                                                                                                       \
-    for (int r = 0; r < 8; r++) {                                                                                                                 \
-        const uint8x16_t v = vld1q_u8(w + (p) * 128 + r * 16);                                                                                    \
-        a[r] = vdotq_laneq_s32(vdotq_laneq_s32(a[r], vreinterpretq_s8_u8(vandq_u8(v, lo)), X, L0), vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), X, L1); \
-    }
-        PLANE(0, x0, 0, 1);
-        PLANE(1, x0, 2, 3);
-        PLANE(2, x1, 0, 1);
-        PLANE(3, x1, 2, 3);
-#undef PLANE
-        const float d = in.dk[k / 8], b = d * in.bs[k];
-        for (int r = 0; r < 8; r += 2) {
-            const float16x8x2_t s = vld2q_f16((const float16_t *) (w + 512) + r * 8);
-            sum[r] = vfmaq_n_f32(
-                vfmaq_f32(sum[r], vcvt_f32_f16(vget_low_f16(s.val[0])), vmulq_n_f32(vcvtq_f32_s32(a[r]), d)), vcvt_f32_f16(vget_low_f16(s.val[1])), b);
-            sum[r + 1] = vfmaq_n_f32(vfmaq_f32(sum[r + 1], vcvt_f32_f16(vget_high_f16(s.val[0])), vmulq_n_f32(vcvtq_f32_s32(a[r + 1]), d)),
-                vcvt_f32_f16(vget_high_f16(s.val[1])), b);
-        }
-    }
-    for (int r = 0; r < 8; r++) vst1q_f32(y + r * 4, sum[r]);
-}
 // Q4_0 (32個ごとに { 倍率 f16, 4bit 16バイト }、値 = 倍率 * (q - 8)) を、値を変えずに他の形式へ移す
 inline void q40_to_q4t(int n, const uint8_t * src, uint8_t * dst) {   // 連続した32行
     memset(dst, 0, (size_t) n / 32 * TILE_BYTES);
@@ -219,13 +189,6 @@ inline void mul4(const Mat & a, int g, const Input & in, float * y) {
         vst1q_f32(y, o);
     } else
         for (int r = 0; r < 4; r++) y[r] = dot_row(a.type, w + a.stride / 4 * r, in);
-}
-
-// 1組分 (rows() 行) の出力を求める
-inline void mul_group(const Mat & a, int g, const Input & in, float * y) {
-    if (a.type == Q4_T) mul32_q4t(a.p + a.stride * g, in, y);
-    else if (a.type == Q8_T) mul32_q8t(a.p + a.stride * g, in.q8.data(), in.d8.data(), in.n, y);
-    else mul4(a, g, in, y);
 }
 
 // ---- 複数の入力をまとめて計算する (smmla)。整数の和は厳密で、浮動小数の足す順序も mul4 と同じなので、結果は mul4 とビット単位で一致する ----
@@ -325,7 +288,7 @@ inline void mulp_q8(const uint8_t * w, const View & v, int t0, int t1, float32x4
             if (two) sum[t - t0 + 1] = s1;
         }
 }
-// NPU 用の並びの1組 (32行) と入力 N 本 (3本まで) の積。重みの読み出しと 4bit の取り出しを共有し、足す順序は mul32_q4t / mul32_q8t と同じ。
+// NPU 用の並びの1組 (32行) と入力 N 本 (3本まで) の積。重みの読み出しと 4bit の取り出しを共有し、足す順序は1本ずつのときと同じ。
 // smmla 用に並べ直す方式は、並べ直しの手間が大きくて半分以下の速さだった。列は c0 から n 列だけを使う (w はその先頭のタイル)
 template <bool Q8, int N> inline void muln_tiled(const uint8_t * w, const Input * const * in, int c0, int n, float * y, size_t ld) {
     const uint8x16_t lo = vdupq_n_u8(15);
@@ -403,6 +366,12 @@ template <bool Q8> inline void mul_strip_(const uint8_t * w, const View & v, int
 inline void mul_strip(Type type, const uint8_t * w, const View & v, int c0, int n, float * y, size_t ld) {
     if (type == Q8_T) mul_strip_<true>(w, v, c0, n, y, ld);
     else mul_strip_<false>(w, v, c0, n, y, ld);
+}
+// 1組分 (rows() 行) の出力を求める
+inline void mul_group(const Mat & a, int g, const Input & in, float * y) {
+    const Input * const one = &in;
+    if (a.tiled()) mul_strip(a.type, a.p + a.stride * g, { in.n, 1, &one, nullptr, nullptr }, 0, in.n, y, 32);
+    else mul4(a, g, in, y);
 }
 // 行の組 g0..g1-1 と全入力の積。y[t*ld + (g-g0)*rows + r]。入力が L1 (96KB) に収まる本数ずつ処理する
 inline void mul_tile(const Mat & a, int g0, int g1, const View & v, float * y, size_t ld) {

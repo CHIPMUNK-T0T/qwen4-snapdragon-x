@@ -10,3 +10,5 @@
 # 公開していない文章が入っている
 /results/stage0/kv/mixed.txt
 __pycache__/
+# 投稿前の下書き
+/results/npu_issue/材料.md

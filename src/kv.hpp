@@ -5,42 +5,49 @@
 // step と prefill は同じ attend を使うので、結果はビット単位で一致する。
 #pragma once
 #include "pack.hpp"
-#include <cstdlib>
+#include <memory>
 #include <new>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 constexpr int KV_DIM = 256, KV_BLOCK = 32, KV_NB = KV_DIM / KV_BLOCK;
 constexpr size_t kv_row_bytes(int bits) { return bits == 16 ? 512 : bits == 8 ? 256 + 16 : 128 + 32; }
 
-// 0 で始まり、触るまで実メモリを使わない配列。長い文脈を確保しても、使った分だけメモリを消費する
-template <class T> struct LazyZero {
-    using value_type = T;
-    LazyZero() = default;
-    template <class U> LazyZero(const LazyZero<U> &) {}
-    T * allocate(size_t n) {
-        if (void * p = calloc(n, sizeof(T))) return (T *) p;
-        throw std::bad_alloc();
+// 番地だけを全長分取っておき、使う所まで実体を付ける配列。最初は 0。付けた分しか、コミットも実メモリも減らない
+template <class T> class Lazy {
+    struct Free {
+        void operator()(T * p) const { VirtualFree(p, 0, MEM_RELEASE); }
+    };
+    std::unique_ptr<T[], Free> p_;
+
+public:
+    Lazy() = default;
+    explicit Lazy(size_t n) : p_((T *) VirtualAlloc(nullptr, n * sizeof(T), MEM_RESERVE, PAGE_READWRITE)) {
+        if (!p_) throw std::bad_alloc();
     }
-    void deallocate(T * p, size_t) { free(p); }
-    template <class U> void construct(U *) {}
-    template <class U, class... A> void construct(U * p, A &&... a) { new (p) U(std::forward<A>(a)...); }   // 引数なしの初期化は calloc の 0 のまま
-    bool operator==(const LazyZero &) const { return true; }
+    // [a, b) を使えるようにする。中身は変わらない
+    void commit(size_t a, size_t b) {
+        if (a < b && !VirtualAlloc(p_.get() + a, (b - a) * sizeof(T), MEM_COMMIT, PAGE_READWRITE)) throw std::bad_alloc();
+    }
+    T & operator[](size_t i) { return p_[i]; }
+    const T & operator[](size_t i) const { return p_[i]; }
+    const T * data() const { return p_.get(); }
 };
-template <class T> using LazyVec = std::vector<T, LazyZero<T>>;
 
 struct KvCache {
-    int bits = 0, n_ctx = 0;
+    int bits = 0, heads = 0, n_ctx = 0;
     size_t row = 0;
-    LazyVec<uint8_t> data;   // [ヘッド][位置][row]。ヘッドごとに連続させ、1ヘッドの計算で余分な行を読まない
-    void init(int bits_, int heads, int n) {
+    Lazy<uint8_t> data;   // [ヘッド][位置][row]。ヘッドごとに連続させ、1ヘッドの計算で余分な行を読まない
+    void init(int bits_, int heads_, int n) {
         if (bits_ != 16 && bits_ != 8 && bits_ != 4) throw std::runtime_error("KV bits must be 16, 8 or 4");
         bits = bits_;
+        heads = heads_;
         n_ctx = n;
         row = kv_row_bytes(bits);
-        data = {};
-        data.resize(row * heads * n);
+        data = Lazy<uint8_t>(row * heads * n);
+    }
+    void room(int a, int b) {   // [a, b) の行を使えるようにする
+        for (int h = 0; h < heads; h++) data.commit(row * ((size_t) h * n_ctx + a), row * ((size_t) h * n_ctx + b));
     }
     uint8_t * at(int h, int pos) { return &data[row * ((size_t) h * n_ctx + pos)]; }
     const uint8_t * at(int h, int pos) const { return &data[row * ((size_t) h * n_ctx + pos)]; }

@@ -155,6 +155,23 @@ int main(int argc, char ** argv) {
         read_call(s + "</function>", read_tools(&refs), c);
         check(c.args.dump() == "{\"b\": \"12345\", \"c\": 12345, \"d\": \"12345\", \"e\": 12345}", "$ref", c.args.dump());
     }
+    // 壊れた UTF-8 が混ざっても、どこで切って渡しても、まとめて直した結果と同じ
+    for (int it = 0; it < 20000; it++) {
+        std::string s, o;
+        for (int q = roll(12); q--;) s += roll(3) ? any(bits) : any(broken);
+        Utf8Stream u;
+        auto add = [&](const std::string & x) {
+            const std::string y = Json::quote(x);
+            o += y.substr(1, y.size() - 2);
+        };
+        for (size_t p = 0; p < s.size();) {
+            const size_t k = (size_t) (1 + roll(4));
+            add(u.push(s.substr(p, k)));
+            p += k;
+        }
+        add(u.rest());
+        check("\"" + o + "\"" == Json::quote(s), "a broken character spoils its neighbours", s);
+    }
     // 理由の中身
     struct {
         const char *s, *code, *name, *key;

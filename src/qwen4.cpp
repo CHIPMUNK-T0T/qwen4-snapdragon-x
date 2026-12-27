@@ -8,12 +8,23 @@ State::State(int n, int kv_bits) : n_ctx(n), ple(PLE_RING * HCD, 0.0f), h(HCD, 0
             k[il].init(kv_bits, KV_HEADS, n);
             v[il].init(kv_bits, KV_HEADS, n);
             ik[il].resize((size_t) IK_RING * IDX_DIM);
-            ip[il].resize((size_t) (n / POOL + 1) * IDX_DIM);
+            ip[il] = Lazy<float>((size_t) (n / POOL + 1) * IDX_DIM);
         } else {
             s[il].assign(GDN_V * GDN_DIM * GDN_DIM, 0.0f);
             conv[il].assign(CONV_RING * GDN_CH, 0.0f);
         }
     }
+}
+void State::room(int n) {
+    if (n <= have) return;
+    n = std::min(n_ctx, (n + ROOM - 1) / ROOM * ROOM);
+    for (int il = 0; il <= N_LAYER; il++)
+        if (is_attn(il)) {
+            k[il].room(have, n);
+            v[il].room(have, n);
+            ip[il].commit((size_t) (have / POOL) * IDX_DIM, (size_t) (n / POOL + 1) * IDX_DIM);
+        }
+    have = n;
 }
 
 // 環状の履歴のうち、位置 pos の直前の n 行だけを写す
@@ -71,11 +82,12 @@ Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens
                 memcpy(&k[il][n * h], st.k[il].at(h, 0), n);
                 memcpy(&v[il][n * h], st.v[il].at(h, 0), n);
             }
-            ip[il].assign(st.ip[il].begin(), st.ip[il].begin() + (size_t) (st.pos / POOL + 1) * IDX_DIM);
+            ip[il].assign(st.ip[il].data(), st.ip[il].data() + (size_t) (st.pos / POOL + 1) * IDX_DIM);
         }
 }
 void Prefix::load(State & st) const {
     if (st.pos || (int) tokens.size() >= st.n_ctx) throw std::runtime_error("the prefix needs a fresh state");
+    st.room((int) tokens.size());
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) {
             const size_t n = st.k[il].row * tokens.size();
@@ -84,7 +96,7 @@ void Prefix::load(State & st) const {
                 memcpy(st.k[il].at(h, 0), &k[il][n * h], n);
                 memcpy(st.v[il].at(h, 0), &v[il][n * h], n);
             }
-            std::copy(ip[il].begin(), ip[il].end(), st.ip[il].begin());
+            std::copy(ip[il].begin(), ip[il].end(), &st.ip[il][0]);
         }
     st.tokens = tokens;
     st.images = images;
@@ -442,49 +454,45 @@ void Model::hc_mix(const Hc & h, const float * res, float * out, float * inject)
 }
 
 // 直前2トークンまでの並びで表を引き、残差に足す
-void Model::ple(State & st, int32_t token) {
-    int64_t ctx[PLE_NGRAM] = { token };
+void Model::ngram(const State & st, int pos, float * emb) const {
+    int64_t ctx[PLE_NGRAM] = { st.tokens[pos] };
     bool cut = false;
     for (int s = 1; s < PLE_NGRAM; s++) {
-        int64_t t = st.pos - s >= 0 ? st.tokens[st.pos - s] : -1;
+        const int64_t t = pos - s >= 0 ? st.tokens[pos - s] : -1;
         cut = cut || t < 0 || t == eos_;
         ctx[s] = cut ? eos_ : t;
     }
-    std::vector<float> emb(PLE_HEADS * PLE_DIM), key(HCD), val(D), gated(HCD), add(HCD), now(HCD), q(D);
     for (int n = 2, h = 0; n <= PLE_NGRAM; n++) {
         uint64_t mixed = 0;
         for (int j = 0; j < n; j++) mixed ^= (uint64_t) ctx[j] * (uint64_t) mult_[j];
         for (int g = 0; g < PLE_HEADS / (PLE_NGRAM - 1); g++, h++)
-            decode_row(table_.type, table_.data + row_bytes(table_.type, PLE_DIM) * (mixed % (uint64_t) size_[h] + off_[h]), &emb[h * PLE_DIM], PLE_DIM);
+            decode_row(table_.type, table_.data + row_bytes(table_.type, PLE_DIM) * (mixed % (uint64_t) size_[h] + off_[h]), emb + h * PLE_DIM, PLE_DIM);
     }
+}
+void Model::ple_gate(int s, const float * res, const float * val, float * key, float * now) const {
+    float q[D];
+    rms_norm(key, ple_nk_ + s * D, key, D);
+    rms_norm(res, ple_nq_ + s * D, q, D);
+    const float dot = dot_f32(key, q, D) / std::sqrt((float) D), m = std::sqrt(std::max(std::fabs(dot), 1e-6f)), g = sigmoid(dot > 0 ? m : dot < 0 ? -m : 0);
+    for (int i = 0; i < D; i++) key[i] = val[i] * g;
+    rms_norm(key, ple_nc_ + s * D, now, D);
+}
+void Model::ple(State & st) {
+    std::vector<float> emb(PLE_HEADS * PLE_DIM), key(HCD), val(D), add(HCD);
+    ngram(st, st.pos, emb.data());
     if (tap) tap("ple_embd", -1, emb.data(), (int) emb.size());
     in_.set(emb.data(), PLE_HEADS * PLE_DIM);
     in_.prepare(ple_key_.type);
     in_.prepare(ple_val_.type);
     mul({ { ple_key_, &in_, key.data() }, { ple_val_, &in_, val.data() } });
     auto hist = [&](int back) { return &st.ple[(size_t) ((st.pos - back + PLE_RING) % PLE_RING) * HCD]; };
-    float * cur = hist(0);
-    for (int s = 0; s < HC; s++) {
-        rms_norm(&key[s * D], ple_nk_ + s * D, &key[s * D], D);
-        rms_norm(&res_[s * D], ple_nq_ + s * D, q.data(), D);
-        float dot = dot_f32(&key[s * D], q.data(), D) / std::sqrt((float) D), m = std::sqrt(std::max(std::fabs(dot), 1e-6f)),
-              g = sigmoid(dot > 0 ? m
-                      : dot < 0   ? -m
-                                  : 0);
-        for (int i = 0; i < D; i++) gated[s * D + i] = val[i] * g;
-        rms_norm(&gated[s * D], ple_nc_ + s * D, &now[s * D], D);
-    }
+    float * now = hist(0);
+    for (int s = 0; s < HC; s++) ple_gate(s, &res_[s * D], val.data(), &key[s * D], now + s * D);
     // 3トークンおきの畳み込み: out = Σ w[k]・x[t-(3-k)*3]
     const float *h9 = hist(9), *h6 = hist(6), *h3 = hist(3);
-    for (int i = 0; i < HCD; i += 4) {
-        const float32x4x4_t w = vld4q_f32(&ple_w_[i * PLE_CONV]);
-        vst1q_f32(&add[i],
-            vsilu(vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(w.val[0], vld1q_f32(h9 + i)), w.val[1], vld1q_f32(h6 + i)), w.val[2], vld1q_f32(h3 + i)), w.val[3],
-                vld1q_f32(&now[i]))));
-    }
+    for (int i = 0; i < HCD; i += 4) vst1q_f32(&add[i], conv4(&ple_w_[i * PLE_CONV], h9 + i, h6 + i, h3 + i, now + i));
     if (tap) tap("ple_conv_out", PLE_LAYER, add.data(), HCD);
-    memcpy(cur, now.data(), HCD * 4);
-    for (int i = 0; i < HCD; i++) res_[i] += gated[i] + add[i];
+    for (int i = 0; i < HCD; i++) res_[i] += key[i] + add[i];
 }
 
 void Model::delta_net(State & st, int il, const float * x, float * y) {
@@ -503,12 +511,8 @@ void Model::delta_net(State & st, int il, const float * x, float * y) {
         float16_t q[GDN_DIM], k[GDN_DIM];
         auto conv = [&](int ch, float * o) {
             for (int i = 0; i < GDN_DIM; i += 4, ch += 4) {
-                const float32x4x4_t w = vld4q_f32(l.conv + ch * GDN_CONV);
-                const float32x4_t now = vld1q_f32(&qkvz_[ch]);
-                vst1q_f32(o + i,
-                    vsilu(vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(w.val[0], vld1q_f32(h3 + ch)), w.val[1], vld1q_f32(h2 + ch)), w.val[2], vld1q_f32(h1 + ch)),
-                        w.val[3], now)));
-                vst1q_f32(h0 + ch, now);
+                vst1q_f32(o + i, conv4(l.conv + ch * GDN_CONV, h3 + ch, h2 + ch, h1 + ch, &qkvz_[ch]));
+                vst1q_f32(h0 + ch, vld1q_f32(&qkvz_[ch]));
             }
         };
         for (int h = a; h < b; h++) {
@@ -529,7 +533,7 @@ void Model::delta_net(State & st, int il, const float * x, float * y) {
                     vst1q_f32(out + j, vdivq_f32(gdn_step<false>(r, k, q, nullptr, e, (float16_t) dm, dot), vdupq_n_f32(std::sqrt((float) GDN_DIM))));
                 }
                 rms_norm(out, l.gnorm, out, GDN_DIM);
-                for (int j = 0; j < GDN_DIM; j += 4) vst1q_f32(out + j, vmulq_f32(vld1q_f32(out + j), vsigmoid(vld1q_f32(z + j))));
+                gate(out, z, GDN_DIM);
             }
         }
     });
@@ -540,12 +544,29 @@ void Model::delta_net(State & st, int il, const float * x, float * y) {
     prof.mark(Prof::GDN_OUT);
 }
 
+void Model::put_kv(State & st, int il, int pos, const Pos & at, float * k, const float * v) const {
+    for (int h = 0; h < KV_HEADS; h++, k += HEAD_DIM, v += HEAD_DIM) {
+        rms_norm(k, l_[il].kn, k, HEAD_DIM);
+        rope(k, at);
+        kv_put(st.k[il].bits, k, st.k[il].at(h, pos));
+        kv_put(st.v[il].bits, v, st.v[il].at(h, pos));
+    }
+}
+void Model::head(const State & st, int il, int h, const Pos & at, const std::vector<int> & cells, const float * qg, float * out) const {
+    thread_local std::vector<float> w;
+    float q[HEAD_DIM];
+    qg += h * 2 * HEAD_DIM;   // 前半は問い合わせ、後半は出力に掛ける強さ
+    rms_norm(qg, l_[il].qn, q, HEAD_DIM);
+    rope(q, at);
+    attend(st.k[il], st.v[il], h / (HEADS / KV_HEADS), cells.data(), (int) cells.size(), q, out, w);
+    gate(out, qg + HEAD_DIM, HEAD_DIM);
+}
 void Model::attention(State & st, int il, const float * x, float * y) {
     const Layer & l = l_[il];
     constexpr int KVD = KV_HEADS * HEAD_DIM;
     const int pos = st.pos, n_block = (pos + 1) / POOL;
     const Pos at3 = st.place(pos);
-    float qg[HEADS * HEAD_DIM * 2], q[HEADS * HEAD_DIM], iq[IDX_HEADS * IDX_DIM], o[HEADS * HEAD_DIM] = {};
+    float qg[HEADS * HEAD_DIM * 2], iq[IDX_HEADS * IDX_DIM], o[HEADS * HEAD_DIM];
     float k[KVD], v[KVD];
     auto raw = [&](int p) { return &st.ik[il][(size_t) (p % IK_RING) * IDX_DIM]; };
     const bool select = n_block > TOP_BLOCKS, scored = select || (tap && n_block > 0);   // 照合時は、選別が要らない長さでも点数を書き出す
@@ -554,13 +575,7 @@ void Model::attention(State & st, int il, const float * x, float * y) {
     const Job jobs[] = { { l.q, &in_, qg }, { l.k, &in_, k }, { l.v, &in_, v }, { l.ik, &in_, raw(pos) }, { l.iq, &in_, iq } };
     mul(jobs, scored ? 5 : 4);
     // 参照する位置を選ぶ: 4トークンの塊を上位512個 + まだ4個に満たない末尾
-    if ((pos + 1) % POOL == 0) {
-        float mean[IDX_DIM] = {}, *dst = &st.ip[il][(size_t) (n_block - 1) * IDX_DIM];
-        for (int t = 0; t < POOL; t++)
-            for (int i = 0; i < IDX_DIM; i++) mean[i] += raw(pos - t)[i] / POOL;
-        rms_norm(mean, l.ikn, dst, IDX_DIM);
-        rope(dst, st.place(pos - POOL + 1));   // 塊は列の順に作り、先頭の列の位置で回す
-    }
+    if ((pos + 1) % POOL == 0) block_key([&](int t) { return raw(pos - t); }, l.ikn, st.place(pos - POOL + 1), &st.ip[il][(size_t) (n_block - 1) * IDX_DIM]);
     thread_local std::vector<int> cells;
     cells.clear();   // 参照する位置 (昇順)
     if (scored) {
@@ -575,22 +590,9 @@ void Model::attention(State & st, int il, const float * x, float * y) {
         if (select) top_blocks(score.data(), n_block, 0, cells);
     }
     for (int t = select ? n_block * POOL : 0; t <= pos; t++) cells.push_back(t);
-    for (int h = 0; h < KV_HEADS; h++) {
-        float * kh = k + h * HEAD_DIM;
-        rms_norm(kh, l.kn, kh, HEAD_DIM);
-        rope(kh, at3);
-        kv_put(st.k[il].bits, kh, st.k[il].at(h, pos));
-        kv_put(st.v[il].bits, v + h * HEAD_DIM, st.v[il].at(h, pos));
-    }
-    pool_.chunks(HEADS, 1, [&, at = cells.data(), n = (int) cells.size()](int a, int b) {
-        thread_local std::vector<float> w;
-        for (int h = a; h < b; h++) {
-            float *qh = &q[h * HEAD_DIM], *out = &o[h * HEAD_DIM];
-            rms_norm(&qg[h * 2 * HEAD_DIM], l.qn, qh, HEAD_DIM);
-            rope(qh, at3);
-            attend(st.k[il], st.v[il], h / (HEADS / KV_HEADS), at, n, qh, out, w);
-            for (int j = 0; j < HEAD_DIM; j += 4) vst1q_f32(out + j, vmulq_f32(vld1q_f32(out + j), vsigmoid(vld1q_f32(&qg[(h * 2 + 1) * HEAD_DIM + j]))));
-        }
+    put_kv(st, il, pos, at3, k, v);
+    pool_.chunks(HEADS, 1, [&, &at = cells](int a, int b) {
+        for (int h = a; h < b; h++) head(st, il, h, at3, at, qg, o + h * HEAD_DIM);
     });
     in_.set(o, HEADS * HEAD_DIM);
     in_.prepare(l.o.type);
@@ -601,20 +603,14 @@ void Model::moe(int il, const float * x, float * y) {
     static_assert(HEAD_DIM == 256);
     constexpr int N = N_USED + 1;   // 最後の1つは共有 Expert
     const Layer & l = l_[il];
-    float p[N_EXPERT], mx = -INFINITY, sum = 0, w[N];
-    int id[N_EXPERT];
+    float p[N_EXPERT], w[N];
+    int id[N_USED];
     float *g = ex_.data(), *u = g + N * FF, *o = u + N * FF;
     in_.set(x, D);
     for (const Mat * m : { &l.router, &l.sgate, &l.gate }) in_.prepare(m->type);
     mul({ { l.sgate, &in_, g + N_USED * FF }, { l.sup, &in_, u + N_USED * FF },
         { l.router, &in_, p } });   // 共有 Expert の前半は振り分け結果を待たずに計算できる
-    for (int e = 0; e < N_EXPERT; e++) {
-        mx = std::max(mx, p[e]);
-        id[e] = e;
-    }
-    std::partial_sort(id, id + N_USED, id + N_EXPERT, [&](int a, int b) { return p[a] > p[b]; });
-    for (int i = 0; i < N_USED; i++) sum += w[i] = std::exp(p[id[i]] - mx);   // 上位8個で割り直すので、全体の softmax は要らない
-    for (int i = 0; i < N_USED; i++) w[i] /= sum;
+    route(p, id, w);
     w[N_USED] = sigmoid(dot_f32(l.srouter, x, D));
     if (tap) {
         float f[N_USED];
@@ -635,9 +631,8 @@ void Model::moe(int il, const float * x, float * y) {
     for (int i = 0; i < N; i++) jobs[i] = { i < N_USED ? at(l.down, id[i]) : l.sdown, &ein_[i], o + i * D };
     pool_.chunks(N, 1, [&](int a, int b) {
         for (int i = a; i < b; i++) {
-            float *s = g + i * FF, *t = u + i * FF;
-            for (int j = 0; j < FF; j += 4) vst1q_f32(s + j, vmulq_f32(vsilu(vld1q_f32(s + j)), vld1q_f32(t + j)));
-            ein_[i].set(s, FF);
+            glu(g + i * FF, u + i * FF, FF);
+            ein_[i].set(g + i * FF, FF);
             ein_[i].prepare(jobs[i].a.type);
         }
     });
@@ -676,7 +671,7 @@ const float * Model::step(State & st, int32_t token, bool want_logits) {
     for (int il = 0; il < N_LAYER; il++) {
         if (il == PLE_LAYER) {
             prof.mark(Prof::OTHER);
-            ple(st, token);
+            ple(st);
             prof.mark(Prof::PLE);
         }
         hc_mix(l_[il].hc_attn, res_.data(), x, inj);

@@ -1,5 +1,6 @@
 // 小さな JSON。API の要求を読み、応答を書くのに使う
 #pragma once
+#include "utf8.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -110,19 +111,11 @@ struct Json {
         std::string o = "\"";
         for (size_t i = 0; i < s.size(); i++) {
             const char c = s[i];
-            const uint8_t u = (uint8_t) c;
-            if (u >= 0x80) {   // 壊れた UTF-8 は U+FFFD にする
-                const size_t n = u >= 0xC2 && u < 0xE0 ? 2 : u >= 0xE0 && u < 0xF0 ? 3 : u >= 0xF0 && u < 0xF5 ? 4 : 0;
-                bool ok = n && i + n <= s.size();
-                for (size_t k = 1; ok && k < n; k++) ok = ((uint8_t) s[i + k] & 0xC0) == 0x80;
-                if (ok && n > 2) {
-                    const uint8_t v = (uint8_t) s[i + 1];
-                    ok = !(u == 0xE0 && v < 0xA0) && !(u == 0xED && v >= 0xA0) && !(u == 0xF0 && v < 0x90) && !(u == 0xF4 && v >= 0x90);
-                }
-                if (ok) {
-                    o += s.substr(i, n);
-                    i += n - 1;
-                } else o += "\xEF\xBF\xBD";
+            if ((uint8_t) c >= 0x80) {   // 壊れた UTF-8 は U+FFFD にする
+                size_t e = i;
+                if (utf8_next(s, e) == 0xFFFD) o += "\xEF\xBF\xBD";
+                else o += s.substr(i, e - i);
+                i = e - 1;
                 continue;
             }
             switch (c) {
@@ -203,20 +196,7 @@ private:
                         else p = back;
                     }
                     if (v >= 0xD800 && v < 0xE000) v = 0xFFFD;   // 組になっていないサロゲート
-                    if (v < 0x80) o += (char) v;
-                    else if (v < 0x800) {
-                        o += (char) (0xC0 | v >> 6);
-                        o += (char) (0x80 | (v & 63));
-                    } else if (v < 0x10000) {
-                        o += (char) (0xE0 | v >> 12);
-                        o += (char) (0x80 | (v >> 6 & 63));
-                        o += (char) (0x80 | (v & 63));
-                    } else {
-                        o += (char) (0xF0 | v >> 18);
-                        o += (char) (0x80 | (v >> 12 & 63));
-                        o += (char) (0x80 | (v >> 6 & 63));
-                        o += (char) (0x80 | (v & 63));
-                    }
+                    utf8_put(v, o);
                     break;
                 }
                 default: fail();

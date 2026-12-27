@@ -13,7 +13,6 @@ namespace qwen4 {
 namespace {
 constexpr const char * MODEL = "qwen4-35b-a3b";
 constexpr int MAX_WAITING = 64, MAX_CONNECTIONS = 64;
-using Clock = std::chrono::steady_clock;
 
 std::atomic<bool> stopping{ false };
 std::atomic<SOCKET> listener{ INVALID_SOCKET };
@@ -139,16 +138,18 @@ private:
         j.keep = (int) j.tok.size();
         f.reply(j.tok);
         const int room = o_.ctx - (int) j.tok.size() - SPEC_MAX;
-        if (room < 1)
-            throw Refused{ 400, "the conversation has " + std::to_string(j.tok.size()) + " tokens, more than the context of " + std::to_string(o_.ctx),
-                "messages", "context_length_exceeded" };
+        if (room < 1) throw too_long(std::to_string(j.tok.size()));
         const char * k = r_.find("max_completion_tokens") ? "max_completion_tokens" : "max_tokens";
         j.max_new = (int) std::min<double>(room, number(k, 1, 1e9, o_.max_new ? o_.max_new : room, true));
+    }
+    Refused too_long(const std::string & n) const {
+        return { 400, "the conversation has " + n + " tokens, more than the context of " + std::to_string(o_.ctx), "messages", "context_length_exceeded" };
     }
     // data: の画像を復号し、縮小する。http の画像は取りに行かない (この PC の中の他のサーバーを読ませる手段にもなるため)
     int take_image(const Json & part, const std::string & at, int pos, Job & j) const {
         auto wrong = [&](const std::string & m) { return bad(at + ": " + m, at); };
         if (o_.mmproj.empty()) throw wrong("images need the vision model (--mmproj)");
+        if (pos >= o_.ctx) throw too_long("at least " + std::to_string(pos));   // 入らないと分かっている画像は復号しない
         const Json *u = part.find("image_url"), *url = u ? u->find("url") : nullptr, *d = u ? u->find("detail") : nullptr;
         if (!url || url->kind != Json::STR) throw wrong("image_url needs a url");
         const std::string detail = d && d->kind != Json::NUL ? d->s : "auto";
@@ -411,7 +412,10 @@ private:
                 j = queue_.front();
                 queue_.pop_front();
             }
-            if (j->cancel) continue;
+            if (j->cancel) {   // 終了のときは接続がまだ待っているので、必ず返事をする
+                j->push(Event::FAIL, "cancelled");
+                continue;
+            }
             try {
                 const std::string end = conversations_.run(*j);
                 j->push(Event::DONE, end);

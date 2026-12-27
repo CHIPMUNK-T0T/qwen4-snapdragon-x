@@ -101,19 +101,24 @@ static int check(Session & s) {
         at += good;
     }
     m.commit(c);
-    auto same = [&](const KvCache & x, const KvCache & y) { return !memcmp(x.at(0, 0), y.at(0, 0), x.row * n) && !memcmp(x.at(1, 0), y.at(1, 0), x.row * n); };
+    auto same = [](const KvCache & x, const KvCache & y, int rows) {
+        return !memcmp(x.at(0, 0), y.at(0, 0), x.row * rows) && !memcmp(x.at(1, 0), y.at(1, 0), x.row * rows);
+    };
     for (int il = 0; il < N_LAYER; il++)
-        if (c.s[il] != e.s[il] || (is_attn(il) && (!same(c.k[il], e.k[il]) || !same(c.v[il], e.v[il])))) {
+        if (c.s[il] != e.s[il] || (is_attn(il) && (!same(c.k[il], e.k[il], n) || !same(c.v[il], e.v[il], n)))) {
             bad++;
             printf("state after rollback differs in layer %d\n", il);
         }
     printf("speculative: %d rounds, %d wrong drafts rolled back\n", rounds, back);
     for (int il = 0; il < N_LAYER; il++)
-        if (a.s[il] != b.s[il] || a.conv[il] != b.conv[il] || a.k[il].data != b.k[il].data || a.v[il].data != b.v[il].data || a.ip[il] != b.ip[il]) {
+        if (a.s[il] != b.s[il] || a.conv[il] != b.conv[il]
+            || (is_attn(il)
+                && (!same(a.k[il], b.k[il], a.have) || !same(a.v[il], b.v[il], a.have)
+                    || memcmp(a.ip[il].data(), b.ip[il].data(), (size_t) (a.have / POOL + 1) * IDX_DIM * 4)))) {
             bad++;
             printf("state differs in layer %d\n", il);
         }
-    bad += a.ple != b.ple;
+    bad += a.ple != b.ple || a.have != b.have;
     printf("%s: %d logits compared, %d tokens\n", bad ? "MISMATCH" : "bit-exact", compared, n);
     return bad != 0;
 }
@@ -354,6 +359,7 @@ static int deep(Session & s) {
         if (n < B) throw std::runtime_error("bad --deep");
         const double before = free_gb();
         State st(n + 2 * ADD + 64, s.o.kv);
+        st.room(n);
         for (int il = 0; il < N_LAYER; il++) {
             st.s[il] = b.s[il];
             st.conv[il] = b.conv[il];

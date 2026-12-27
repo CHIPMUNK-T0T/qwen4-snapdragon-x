@@ -47,14 +47,18 @@ struct Layer {
 constexpr int IK_RING = 64;   // 平均する前の検索キーは、4トークンの塊が埋まるまでと、少し巻き戻す分だけあればよい
 struct State {
     explicit State(int n_ctx, int kv_bits = 8);
-    // 1トークン増えるごとに使うメモリ (KV と検索キー)。全部で n_ctx 分を確保するが、実メモリは使った分だけ減る
+    // 1トークン増えるごとに使うメモリ (KV と検索キー)。番地は n_ctx 分を取り、メモリは room で伸ばした分だけ減る
     static constexpr size_t token_bytes(int kv_bits) { return (KV_HEADS * 2 * kv_row_bytes(kv_bits) + IDX_DIM * 4 / POOL) * (N_LAYER / 4 + 1); }
-    int n_ctx, pos = 0;
+    // 位置 n の手前まで書けるようにする (ROOM トークン刻み)。足りなければ bad_alloc で、会話は元のまま
+    static constexpr int ROOM = 4096;
+    void room(int n);
+    int n_ctx, pos = 0, have = 0;   // have: 書ける長さ
     std::vector<int32_t> tokens;
     std::vector<Image> images;   // 位置の順。これから読む分も、prefill の前に入れておく (tokens には <|image_pad|> が並ぶ)
     Pos place(int i) const { return qwen4::place(images, i); }   // 列 i の位置の番号
-    // これから読む列の画像の埋め込みがそろっているか
-    void ready(int from, int T) const {
+    // これから読む列の準備: 書く場所を取り、画像の埋め込みがそろっているかを見る
+    void ready(int from, int T) {
+        room(from + T);
         for (const Image & m : images)
             if (m.at < from + T && m.end() > from && !m.x) throw std::runtime_error("the image is not encoded");
     }
@@ -64,7 +68,7 @@ struct State {
     // QSA: KV と、検索キー (生) [位置 % IK_RING][128]、4トークンごとの平均 [位置 / 4][128]
     KvCache k[N_LAYER + 1], v[N_LAYER + 1];
     std::vector<float> ik[N_LAYER + 1];
-    LazyVec<float> ip[N_LAYER + 1];
+    Lazy<float> ip[N_LAYER + 1];
     // N-gram の畳み込み履歴 [位置 % PLE_RING][HCD]
     std::vector<float> ple;
     // 検証 (verify) は s を書き換えず、更新の材料 (減衰 - 1、書き込む値 e、鍵 k) だけを残す。受理した先頭 pending 個は、次の計算のついでに s へ反映する
@@ -204,7 +208,13 @@ private:
     void mul(const Job * jobs, int n);   // 複数の行列積を1回の並列区間でまとめて計算する
     void hc_down(const Hc & h, int T, const View & v, float * lo);   // down が NPU 用の並びのとき
     void hc_mix(const Hc & h, const float * res, float * out, float * inject);
-    void ple(State & st, int32_t token);
+    // step とまとめ計算の共通部分
+    void ngram(const State & st, int pos, float * emb) const;   // 位置 pos までの語の並びで表を引く。emb [PLE_HEADS][PLE_DIM]
+    void ple_gate(
+        int s, const float * res, const float * val, float * key, float * now) const;   // 残差1本分。key に、強さを掛けた val を上書きする。now: 畳み込みの入力
+    void put_kv(State & st, int il, int pos, const Pos & at, float * k, const float * v) const;
+    void head(const State & st, int il, int h, const Pos & at, const std::vector<int> & cells, const float * qg, float * out) const;   // attention の1ヘッド分
+    void ple(State & st);
     void delta_net(State & st, int il, const float * x, float * y);
     void attention(State & st, int il, const float * x, float * y);
     void moe(int il, const float * x, float * y);
@@ -225,7 +235,8 @@ private:
     void blayers(State & st, const int32_t * tok, int T, bool spec);   // 埋め込みから最終層まで。残差は b_.res に残る
     void feed(State & st, const int32_t * tok, int T);   // 直前の blayers の結果で MTP 層のキャッシュを進める
     const float * bhead(const Hc & h, const float * res, int T);
-    void unembed(std::initializer_list<BJob> jobs, int T);
+    float * raw_out(float * lg, int T);
+    void by_id(float * lg, int T);
     void unembed(const float * x, float * lg);   // 出力層。logits は語の番号順に直して返す
     void guess(const State * const * st, int n, int * out);   // 直前の mtp の残差から次の語を予想する。使いそうな種類の語だけを調べる
     void sort_vocab(const std::string & path);

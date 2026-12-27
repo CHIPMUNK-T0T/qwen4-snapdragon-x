@@ -711,6 +711,41 @@ int main(int argc, char ** argv) try {
         snprintf(info, sizeof info, "%.4f ms per token, at most %zu states, a mask here takes %.2f ms", d, most, e);
         check("a very long counted string", ok, info);
     }
+    {   // 入り組んだ schema で止まらないか
+        t0 = clk::now();
+        Matcher m(of(R"({"anyOf":[{"type":"array","items":{"$ref":"#"}},{"type":"array","items":{"$ref":"#"}},{"type":"string"}]})"), vocab);
+        bool ok = true;
+        for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("["));
+        m.mask();
+        ok = ok && feed(m, t.encode("\"a\"")) && !m.allow(END);
+        for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("]"));
+        const double a = ms(t0);
+        t0 = clk::now();
+        const std::string word(300000, 'x');
+        Matcher w(of("{\"const\":\"" + word + "\"}"), vocab);
+        ok = ok && feed(w, t.encode("\"" + word + "\"")) && w.allow(END);
+        const double b = ms(t0);
+        t0 = clk::now();
+        std::string wide = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"$ref\":\"#/$defs/a0\"}},\"$defs\":{";
+        for (int i = 0; i < 5; i++) {
+            wide += "\"a" + std::to_string(i) + "\":{\"anyOf\":[";
+            for (int k = 0; k < 40; k++)
+                wide += std::string(k ? "," : "") + (i < 4 ? "{\"$ref\":\"#/$defs/a" + std::to_string(i + 1) + "\"}" : "{\"type\":\"integer\"}");
+            wide += "]},";
+        }
+        wide += "\"z\":{}}}";
+        const Json par = Json::parse(wide);
+        const bool vague = schema_kinds(par.find("properties")->find("x"), par) == 0;
+        bool refused = false;
+        try {
+            const Json f = Json::parse("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":" + wide + "}}]");
+            Grammar::make(false, nullptr, read_tools(&f), true);
+        } catch (const Refused & e) { refused = e.status == 400; }
+        const double c = ms(t0);
+        char info[200];
+        snprintf(info, sizeof info, "ambiguous recursion %.0f ms, a const of 300,000 characters %.0f ms, nested choices %.0f ms", a, b, c);
+        check("schemas that could run forever", ok && m.allow(END) && vague && refused && a < 3000 && b < 3000 && c < 3000, info);
+    }
     if (out) fclose(out);
     printf("%s (%.1f s, %d calls)\n", failed ? "FAILED" : "all passed", ms(begin) * 1e-3, calls_seen);
     return failed > 0;
