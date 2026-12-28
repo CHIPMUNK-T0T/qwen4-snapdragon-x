@@ -8,9 +8,10 @@ if [ ! -f $O/ffn_mixed-39.bin ]; then
   uv run --no-project --with numpy python tools/htp/inputs.py $O/dump.bin $O 0 20 39 && rm $O/dump.bin || exit 1
 fi
 "/c/Program Files/LLVM/bin/clang++.exe" -std=c++20 -O2 -march=armv8.6-a+i8mm+bf16+dotprod+fp16+fp16fml -D_CRT_SECURE_NO_WARNINGS -Isrc tests/htp_vectors.cpp -o $O/htp_vectors.exe || exit 1
-"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -Wall -Isrc/htp tests/htp_sim.c -lm -o $O/htp_sim.elf || exit 1
+"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -Wall -Wno-unused-function -Isrc/htp -Itools/htp/device tests/htp_sim.c -lm -o $O/htp_sim.elf || exit 1
+sim() { (cd $O && timeout 100 "../../$H/bin/hexagon-sim.exe" --mv73 --simulated_returnval htp_sim.elf -- "$@" 2>&1 | grep -vE "INFO|^$|T[0-9]:|Done|Total"); }
 n=0; for t in "0 36 36 0 14" "20 34 2 0 40" "39 1 1 0 110"; do   # 層、トークン数、入力の種類、Expert の範囲
   n=$((n + 1)); set -- $t
-  (echo "== layer $1: tokens, kinds, experts from, to: $2 $3 $4 $5"; $O/htp_vectors.exe $M $1 $O/ffn_mixed-$1.bin $2 $3 $4 $5 $O/v$n.bin && cd $O &&
-    timeout 100 "../../$H/bin/hexagon-sim.exe" --mv73 --simulated_returnval htp_sim.elf -- v$n.bin 2>&1 | grep -vE "INFO|^$|T[0-9]:|Done|Total") > $O/s$n.txt & done; wait
-cat $O/s[0-9].txt; ! grep -q FAIL $O/s[0-9].txt && [ "$(cat $O/s[0-9].txt | grep -c '^ok')" = $((n * 4)) ]
+  (echo "== layer $1: tokens, kinds, experts from, to: $2 $3 $4 $5"; $O/htp_vectors.exe $M $1 $O/ffn_mixed-$1.bin $2 $3 $4 $5 $O/v$n.bin && sim v$n.bin) > $O/s$n.txt & done
+($O/htp_vectors.exe $M 0 $O/ffn_mixed-0.bin 1 1 0 0 $O/w.bin && sim w.bin work) > $O/s9.txt & wait   # 実機の速さの測定に使う仕事
+cat $O/s[0-9].txt; ! grep -q FAIL $O/s[0-9].txt && [ "$(cat $O/s[0-9].txt | grep -c '^ok')" = $((n * 4 + 1)) ]

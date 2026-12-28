@@ -1,5 +1,0 @@
-#include "AEEStdDef.idl"
-#include "remote.idl"
-interface q4npu : remote_handle64 {
-    long dot(in sequence<octet> a, in sequence<octet> b, rout long sum, rout long arch, rout uint64 cycles);
-};

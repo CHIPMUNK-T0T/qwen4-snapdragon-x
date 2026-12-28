@@ -16,7 +16,9 @@ enum { HTP_TILE = 2048, HTP_DEEP = 32, Q4T_BYTES = 640, Q8T_BYTES = 1088 };   //
 #define STORE(p) (*(HVX_UVector *) (p))
 static inline int min_i(int a, int b) { return a < b ? a : b; }
 static inline HVX_Vector mul_hf(HVX_Vector a, HVX_Vector b) { return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, b)); }
-static inline HVX_Vector mul_add_hf(HVX_Vector a, HVX_Vector b, HVX_Vector c) { return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(a, b), c)); }
+static inline HVX_Vector mul_add_hf(HVX_Vector a, HVX_Vector b, HVX_Vector c) {
+    return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(a, b), c));
+}
 // fp32 の 32個ずつを fp16 にして、a を偶数番目、b を奇数番目に置く
 static inline HVX_Vector narrow(HVX_Vector a, HVX_Vector b) {
     const HVX_Vector z = Q6_V_vzero();

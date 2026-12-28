@@ -1,0 +1,11 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+// qaic cannot read non-ASCII comments
+interface q4npu : remote_handle64 {
+    // which of the clocks, VTCM and HMX could be reserved
+    long info(rout string text);
+    // tests/htp_check.h. 1: a result is wrong
+    long check(in sequence<octet> file, rout string text);
+    // work.h on several threads at once. us: how long it took
+    long time(in long what, in long threads, in long reps, in sequence<octet> data, rout int64 done, rout uint64 cycles, rout uint64 us);
+};

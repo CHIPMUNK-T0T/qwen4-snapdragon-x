@@ -1,133 +1,26 @@
-// 自作の NPU カーネルを、Hexagon のシミュレーターの上で確かめる: htp_sim <htp_vectors が作ったファイル>
-#include "moe.h"
+// 自作の NPU カーネルを、Hexagon のシミュレーターの上で確かめる: htp_sim <htp_vectors が作ったファイル> [work]
+#include "htp_check.h"
+#include "work.h"
 #include <hexagon_standalone.h>
-#include <stdio.h>
-#include <stdlib.h>
-static int bad = 0;
-static void result(int ok, const char * what) {
-    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    bad |= !ok;
-}
-static void * load(FILE * f, size_t n) {
-    void * p = memalign(128, n);
-    if (!p || fread(p, 1, n, f) != n) printf("FAIL short file or no memory (%u bytes)\n", (unsigned) n), exit(1);
-    return p;
-}
-static Route r;
 int main(int argc, char ** argv) {
     // VTCM と HMX を使えるようにする (実機では OS がする)。速さは実機でしか測れないので、ここでは測らない
     const uint32_t v = __rdcfg(__vtcm_base) << 16;
     add_translation_extended(1, (void *) v, v, 64, 7, 6, 0, 0, 3);
     asm volatile("r0 = ssr\n r0 = setbit(r0, #26)\n ssr = r0\n isync" ::: "r0");
-    FILE * f = fopen(argc > 1 ? argv[1] : "vectors.bin", "rb");
-    int32_t h[3];
-    if (!f || fread(h, 4, 3, f) != 3) return printf("FAIL no vectors\n"), 1;
-    const int T = h[0], G = groups_of(T);
-    enum { M4 = KD * KF * Q4T_BYTES, M8 = KD * KF * Q8T_BYTES };
-    const float * xf = load(f, 4 * D * T);
-    Moe m;
-    m.router = load(f, 2 * D * N_EXPERT);
-    m.shared_gate = load(f, 4 * D);
-    const int32_t * used = load(f, 4 * N_EXPERT);
-    const uint8_t * s = load(f, 3 * M8);
-    m.shared = (Expert){ s, s + M8, s + 2 * M8, D, FF, 1 };
-    int first = -1, count = 0;
-    for (int e = 0; e < N_EXPERT; e++) {
-        m.expert[e] = used[e] ? load(f, 3 * M4) : 0;
-        if (used[e]) first = first < 0 ? e : first, count++;
+    FILE * f = argc > 1 ? fopen(argv[1], "rb") : 0;
+    if (!f) return printf("FAIL no vectors\n"), 1;
+    fseek(f, 0, SEEK_END);
+    const size_t n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t * p = memalign(128, n);
+    if (!p || fread(p, 1, n, f) != n) return printf("FAIL cannot read the vectors\n"), 1;
+    if (argc > 2) {   // 実機の速さの測定に使う仕事 (tools/htp/device/work.h) が、止まらずに終わるかだけを見る
+        for (int w = 0; w < W_COUNT; w++)
+            if (work(w, 1, p, n, (uint8_t *) v) <= 0) return printf("FAIL work %d\n", w), 1;
+        return printf("ok   %d kinds of work for the device\n", W_COUNT), 0;
     }
-    const int32_t * id = load(f, 4 * T * N_USED);
-    const float *w = load(f, 4 * T * (N_USED + 1)), *want = load(f, 4 * D * T), *cpu = load(f, 4 * D * T);
-    uint8_t *unit = (uint8_t *) v, *act = unit + HTP_TILE, *work = act + (size_t) G * KD * HTP_TILE;
-    hmx_unit_scale(unit);
-    Q6_bias_mxmem2_A(unit);
-    char line[200];
-
-    // 重みを開く: 1つずつの計算と比べる
-    float e4 = 0, e8 = 0, eb = 0;
-    q4t_to_tiles(m.expert[first], work, KD);
-    for (int i = 0; i < 32 * D; i += 7) {
-        const int c = i / 32, o = i % 32;
-        const uint8_t * p = m.expert[first] + c / 32 * Q4T_BYTES;
-        const int q = p[c % 32 / 8 * 128 + o * 4 + c % 4];
-        const hf * d = (const hf *) (p + 512 + o * 4);
-        const float a = (float) d[0] * (c & 4 ? q >> 4 : q & 15) + (float) d[1], b = ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)];
-        e4 = fmaxf(e4, fabsf(a - b) / (fabsf((float) d[0]) + 1e-9f));
-    }
-    q8t_to_tiles(s, work, KD);
-    for (int i = 0; i < 32 * D; i += 7) {
-        const int c = i / 32, o = i % 32;
-        const uint8_t * p = s + c / 32 * Q8T_BYTES;
-        const float d = ((const hf *) (p + 1024))[o], a = d * (int8_t) p[c % 32 / 4 * 128 + o * 4 + c % 4];
-        e8 = fmaxf(e8, fabsf(a - ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)]) / (fabsf(d) + 1e-9f));
-    }
-    bf16_to_tiles(m.router + 96 * D, D, work, KD);
-    for (int i = 0; i < 32 * D; i += 7) {
-        const int c = i / 32, o = i % 32;
-        union {
-            uint32_t u;
-            float f;
-        } a = { (uint32_t) m.router[(96 + o) * D + c] << 16 };
-        eb = fmaxf(eb, fabsf(a.f - ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)]) / (fabsf(a.f) + 1e-4f));
-    }
-    snprintf(line, sizeof line, "weights: 4bit %.4f of a step, 8bit %.4f of a step, router %.5f relative, at most", e4, e8, eb);
-    result(e4 < 0.05f && e8 < 0.15f && eb < 0.002f, line);
-
-    // silu: -40〜40
-    const SiluTable silu = silu_table();
-    float se = 0, sx = 0;
-    for (int i = 0; i < 200; i++) {
-        hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
-        for (int j = 0; j < 64; j++) a[j] = (float) (i * 64 + j) / 160.0f - 40.0f;
-        *(HVX_Vector *) b = Q6_Vhf_equals_Vqf16(silu_qf16(*(HVX_Vector *) a, &silu));
-        for (int j = 0; j < 64; j++) {
-            const float x = a[j], d = fabsf((float) b[j] - x / (1 + expf(-x))) / fmaxf(1, fabsf(x));
-            if (d > se) se = d, sx = x;
-        }
-    }
-    snprintf(line, sizeof line, "silu: at most %.6f off (relative above 1; at %.2f)", se, sx);
-    result(se < 0.003f, line);
-
-    // 振り分け: 選んだ Expert と重み
-    hf *x = memalign(128, 2 * D * T), *y = memalign(128, 2 * D * T);
-    to_hf(xf, x, D * T);
-    for (int g = 0; g < G; g++) gather_tiles(x + g * 32 * D, D, 0, min_i(32, T - g * 32), act + g * KD * HTP_TILE, KD);
-    route(&m, x, act, T, &r, work);
-    int other = 0, most = 0;
-    float we = 0;
-    int per[N_EXPERT] = { 0 };
-    for (int t = 0; t < T; t++) {
-        for (int i = 0; i < N_USED; i++) {
-            const int e = r.id[t * N_USED + i];
-            int j = 0;
-            while (j < N_USED && id[t * N_USED + j] != e) j++;
-            if (++per[e] > most) most = per[e];
-            if (j == N_USED) other++;
-            else we = fmaxf(we, fabsf((float) r.w[t * N_USED + i] - w[t * (N_USED + 1) + j]));
-            if (!m.expert[e] && e >= h[1] && e < h[2]) m.expert[e] = m.expert[first];   // 僅差で違うものを選んだとき。重みが無いので別のもので代える (誤差に出る)
-        }
-        we = fmaxf(we, fabsf((float) r.shared[t] - w[t * (N_USED + 1) + N_USED]));
-    }
-    snprintf(line, sizeof line, "route: %d of %d choices differ, weights at most %.5f off", other, T * N_USED, we);
-    result(other <= T * N_USED / 100 && we < 0.005f, line);
-
-    // 1層分の合算
-    memset(y, 0, 2 * D * T);
-    experts(&m, x, act, T, &r, h[1], h[2], y, work, &silu);
-    float * out = memalign(128, 4 * D * T);
-    to_sf(y, out, D * T);
-    double n = 0, c = 0, a = 0, worst = 0;
-    for (int t = 0; t < T; t++) {
-        double tn = 0, ta = 0;
-        for (int i = t * D; i < (t + 1) * D; i++) {
-            const double e = out[i] - want[i], k = cpu[i] - want[i];
-            tn += e * e, c += k * k, ta += (double) want[i] * want[i];
-        }
-        n += tn, a += ta;
-        if (sqrt(tn / ta) > worst) worst = sqrt(tn / ta);
-    }
-    n = sqrt(n / a), c = sqrt(c / a);
-    snprintf(line, sizeof line, "moe: %d tokens, %d experts (at most %d tokens each): relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, count, most, n, worst, c);
-    result(n <= c, line);
+    static char log[4096];
+    const int bad = htp_check(p, n, (uint8_t *) v, log, sizeof log);
+    printf("%s", log);
     return bad;
 }
