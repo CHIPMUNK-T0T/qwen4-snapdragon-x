@@ -1,0 +1,16 @@
+#!/bin/bash
+# 自作の NPU カーネルを、Hexagon のシミュレーターで確かめる (NPU も PC の設定も使わない)
+# 入力は、エンジンが results/engine/p512.tok の末尾 48 トークンで計算した MoE の入力 (build/htp/ffn_mixed-<層>.bin)。無ければ作る
+cd "$(dirname "$0")/../.." || exit 1
+H=$(ls -d third_party/hexagon-sdk/*/tools/HEXAGON_Tools/*/Tools | tail -1); O=build/htp; mkdir -p $O; M=models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf
+if [ ! -f $O/ffn_mixed-39.bin ]; then
+  build/release/qwen4.exe $M results/engine/p512.tok --dump $O/dump.bin --dump-from 464 | tail -1
+  uv run --no-project --with numpy python tools/htp/inputs.py $O/dump.bin $O 0 20 39 && rm $O/dump.bin || exit 1
+fi
+"/c/Program Files/LLVM/bin/clang++.exe" -std=c++20 -O2 -march=armv8.6-a+i8mm+bf16+dotprod+fp16+fp16fml -D_CRT_SECURE_NO_WARNINGS -Isrc tests/htp_vectors.cpp -o $O/htp_vectors.exe || exit 1
+"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -Wall -Isrc/htp tests/htp_sim.c -lm -o $O/htp_sim.elf || exit 1
+n=0; for t in "0 36 36 0 14" "20 34 2 0 40" "39 1 1 0 110"; do   # 層、トークン数、入力の種類、Expert の範囲
+  n=$((n + 1)); set -- $t
+  (echo "== layer $1: tokens, kinds, experts from, to: $2 $3 $4 $5"; $O/htp_vectors.exe $M $1 $O/ffn_mixed-$1.bin $2 $3 $4 $5 $O/v$n.bin && cd $O &&
+    timeout 100 "../../$H/bin/hexagon-sim.exe" --mv73 --simulated_returnval htp_sim.elf -- v$n.bin 2>&1 | grep -vE "INFO|^$|T[0-9]:|Done|Total") > $O/s$n.txt & done; wait
+cat $O/s[0-9].txt; ! grep -q FAIL $O/s[0-9].txt && [ "$(cat $O/s[0-9].txt | grep -c '^ok')" = $((n * 4)) ]

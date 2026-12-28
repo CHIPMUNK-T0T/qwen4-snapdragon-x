@@ -686,6 +686,7 @@ const float * Model::step(State & st, int32_t token, bool want_logits) {
         prof.mark(Prof::OTHER);
         hc_mix(l_[il].hc_ffn, res_.data(), x, inj);
         prof.mark(Prof::HC);
+        if (tap) tap("ffn_mixed", il, x, D);
         moe(il, x, y);
         prof.mark(Prof::EXPERTS);
         if (tap) tap("ffn_out", il, y, D);
