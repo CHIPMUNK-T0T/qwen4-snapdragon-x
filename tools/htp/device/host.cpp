@@ -74,25 +74,36 @@ int main(int argc, char ** argv) {
         bad |= r;
         release(p);
     }
-    const int size = 128 << 20;   // L2 (1MB) や、システムのキャッシュに収まらない大きさ
+    // L2 (1MB) や、システムのキャッシュに収まらない大きさ。1回に 64MB 以上を渡すと、計算は終わるのに
+    // 戻り値が (エラーなしで) 0 になる (2026-12-29、32MB までは正しい)
+    const int size = 32 << 20;
     auto * data = (unsigned char *) alloc(25, 1, size);
     if (!data) return printf("no shared memory\n"), 1;
     for (int i = 0; i < size; i++) data[i] = (unsigned char) (i * 2654435761u >> 24);
     Meter m;
-    Meter::Snap a = m.snap();
-    Sleep(3000);
-    Meter::Snap b = m.snap();
+    Meter::Snap a, b;
     auto watts = [&] { return b.t[0] > a.t[0] ? (b.e[0] - a.e[0]) * 3.6e-9 / ((b.t[0] - a.t[0]) * 1e-3) : 0; };
-    const double idle = watts();
-    printf("%-40s %10s %-10s %8s %8s\n", "", "speed", "", "MHz", "extra W");
+    double low = 1e9;
+    printf("%-40s %10s %-10s %8s %8s %8s\n", "", "speed", "", "MHz", "watts", "extra");
     for (const Kind & k : kinds) {
         int64 done = 0;
         uint64 cyc = 0, us = 0;
         int reps = 16;
+        double idle = 0;
+        if (k.power) {   // 他の作業の影響を減らすため、待っているときの電力を毎回すぐ前で測る
+            a = m.snap();
+            Sleep(3000);
+            b = m.snap();
+            low = std::min(low, idle = watts());
+        }
         const double want = k.power ? 5e6 : 5e5;
         for (;; reps = (int) std::min(1e9, reps * std::max(2.0, want / (double) std::max<uint64>(us, 1)))) {   // 決めた長さになる回数を探す
             a = m.snap();
             if ((r = q4npu_time(h, k.what, k.threads, reps, data, size, &done, &cyc, &us))) break;
+            if (done <= 0 || !us) {   // 値が返っていない。続けると回数が際限なく増える
+                r = -1;
+                break;
+            }
             b = m.snap();
             if ((double) us > want * 0.7) break;
         }
@@ -102,10 +113,10 @@ int main(int argc, char ** argv) {
             continue;
         }
         printf("%-40s %10.2f %-10s %8.0f", k.name, (double) done / (double) us * 1e6 * k.scale, k.unit, (double) cyc / (double) us);
-        k.power ? printf(" %8.1f\n", watts() - idle) : printf("\n");
+        k.power ? printf(" %8.1f %8.1f\n", watts(), watts() - idle) : printf("\n");
     }
     release(data);
     q4npu_close(h);
-    printf("idle %.1f W\n", idle);
+    printf("idle %.1f W\n", low);
     return bad;
 }

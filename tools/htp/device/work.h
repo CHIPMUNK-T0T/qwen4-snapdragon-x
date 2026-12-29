@@ -23,8 +23,9 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
     for (int i = 0; i < reps; i++) switch (what) {
         case W_OPEN4:
         case W_OPEN8:
+            fetch(data + at + strip, (int) strip);
             open_strip(data + at, wide, 0, KD, b);
-            at = at + 2 * strip <= n ? at + strip : 0;
+            at = at + 3 * strip <= n ? at + strip : 0;   // 先読みも範囲の中に収める
             done += KD;
             break;
         case W_OPEN4_NEAR:   // 同じ重みをくり返し開く (L2 に載った状態)
@@ -58,9 +59,10 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
             break;
         case W_READ: {
             HVX_Vector s = Q6_V_vzero();
+            fetch(data + at + 131072, 131072);
             for (int k = 0; k < 1024; k++) s = Q6_V_vxor_VV(s, LOAD(data + at + k * 128));
             *(volatile HVX_Vector *) c = s;
-            at = at + 2 * 131072 <= n ? at + 131072 : 0;
+            at = at + 3 * 131072 <= n ? at + 131072 : 0;
             done += 128;
             break;
         }

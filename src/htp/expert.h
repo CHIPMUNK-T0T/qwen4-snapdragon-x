@@ -50,6 +50,9 @@ static inline void open_strip(const uint8_t * w, int wide, int strip, int k, uin
     if (wide) q8t_to_tiles(w + (size_t) strip * k * Q8T_BYTES, dst, k);
     else q4t_to_tiles(w + (size_t) strip * k * Q4T_BYTES, dst, k);
 }
+// 続きの bytes バイトを L2 に先に頼んでおく (待たない)。次に使う 40KB を頼むと、重みを開く速さが約10倍になる。80KB 以上先だと、4スレッドでは L2 からあふれて遅くなる。
+// CPU と共有していない番地を頼むと、NPU 側のプログラムごと落ちる (2026-12-29)
+static inline void fetch(const uint8_t * p, int bytes) { Q6_l2fetch_AP((void *) p, (uint64_t) 128 << 32 | 128u << 16 | (unsigned) bytes / 128); }
 static inline int groups_of(int T) { return (T + 31) / 32; }
 // expert が作業に使うタイルの数
 static inline int expert_tiles(int n, int ff, int T) { return n / 32 + groups_of(T) * (2 * ff / 32 + 2); }
@@ -58,7 +61,14 @@ static inline int expert_tiles(int n, int ff, int T) { return n / 32 + groups_of
 static inline void expert(const Expert * e, const uint8_t * act, const int16_t * at, const hf * w, int T, hf * y, uint8_t * vtcm, const SiluTable * silu) {
     const int kn = e->n / 32, kf = e->ff / 32, G = groups_of(T);
     uint8_t *wgt = vtcm, *g = wgt + kn * HTP_TILE, *u = g + G * kf * HTP_TILE, *out = u + G * kf * HTP_TILE;
+    const int tile = e->wide ? Q8T_BYTES : Q4T_BYTES, in = kn * tile, back = kf * tile, far = kn / kf;   // far 本の down が、gate や up の1本と同じ大きさ
+    fetch(e->gate, in);
+    fetch(e->up, in);
     for (int s = 0; s < kf; s++) {
+        if (s + 1 < kf) {
+            fetch(e->gate + (s + 1) * in, in);
+            fetch(e->up + (s + 1) * in, in);
+        } else fetch(e->down, far * back);
         open_strip(e->gate, e->wide, s, kn, wgt);
         for (int i = 0; i < G; i++) hmx_mul(act + i * kn * HTP_TILE, wgt, kn, g + (i * kf + s) * HTP_TILE);
         open_strip(e->up, e->wide, s, kn, wgt);
@@ -66,6 +76,7 @@ static inline void expert(const Expert * e, const uint8_t * act, const int16_t *
     }
     glu_tiles(g, u, G * kf, silu);
     for (int s = 0; s < kn; s += 2) {
+        if (s + far + 2 <= kn) fetch(e->down + (s + far) * back, 2 * back);
         for (int k = 0; k < 2; k++) {
             open_strip(e->down, e->wide, s + k, kf, wgt);
             for (int i = 0; i < G; i++) hmx_mul(g + i * kf * HTP_TILE, wgt, kf, out + (i * 2 + k) * HTP_TILE);
