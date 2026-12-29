@@ -11,4 +11,10 @@ interface q4npu : remote_handle64 {
     // one layer on a file of htp_vectors (MoE), htp_vectors_delta, htp_vectors_qsa or htp_vectors_hc that is already shared (fastrpc_mmap). at: where the file starts
     // y: fp16 [T][2048], then the chosen experts int16 [T][8] or the DeltaNet state afterwards fp16 [32][128][128] or the new K and V rows [2][2][T][272] or the residual fp16 [T][4][2048] and strengths [T][4]
     long layer(in long fd, in long at, in long size, in long threads, in long reps, rout sequence<octet> y, rout string text, rout uint64 cycles, rout uint64 us);
+    // the whole model (src/htp/pass.h). fds: 40 layers, 10 KV buffers and the n-gram weights, shared with FASTRPC_MAP_FD_DELAYED; -1 for a missing one. Clears the state
+    long start(in sequence<long> fds, in long n_ctx);
+    // adds up the 32-bit words of layer il as the NPU sees them
+    long sum(in long il, rout uint64 total);
+    // T tokens from position P through the first layers. res: fp16 [T][4][2048]. plain: without DMA. us: per kind of work
+    long pass(in long P, in long T, in long layers, in long threads, in long plain, in sequence<octet> emb, in sequence<octet> words, in sequence<octet> rot, rout sequence<octet> res, rout sequence<uint64> us);
 };

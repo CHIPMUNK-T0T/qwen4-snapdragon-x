@@ -4,6 +4,7 @@
 #include "HAP_perf.h"
 #include "HAP_power.h"
 #include "htp_check.h"
+#include "pass.h"
 #include "q4npu.h"
 #include "qurt.h"
 #include "work.h"
@@ -57,7 +58,9 @@ AEEResult q4npu_open(const char * uri, remote_handle64 * h) {
     *h = (remote_handle64) (uintptr_t) c;
     return 0;
 }
+static void all_free(void);
 AEEResult q4npu_close(remote_handle64 h) {
+    all_free();
     Ctx * c = (Ctx *) (uintptr_t) h;
     if (c->res) HAP_compute_res_release(c->res);
     power(c, 0, HAP_DCVS_VCORNER_DISABLE);
@@ -79,6 +82,8 @@ typedef struct {
     size_t cap;
     int64_t done;
     struct Layer * layer;
+    Pass * pass;   // kind 2 で、0 でなければ全体の計算
+    Team * team;
 } Job;
 enum { COPIES = 6 };
 typedef struct Layer {   // 1層分の計算。moe、delta、qsa、hc のどれか
@@ -128,7 +133,7 @@ static void run(void * p) {
     const int hmx = j->id == 0;
     j->r = -1;
     if (j->kind == 2) {   // 最後の1本が HMX の専用
-        Team * team = &j->layer->team;
+        Team * team = j->team;
         if (j->id == team->n) {
             j->r = HAP_compute_res_hmx_lock(j->c->res);
             if (!j->r) {
@@ -141,7 +146,8 @@ static void run(void * p) {
             int s;
             while (!(s = __atomic_load_n(&team->served, __ATOMIC_ACQUIRE))) nap();
             if (s > 0) {
-                layer(j->layer, j->reps, j->c->vtcm + HTP_TILE, j->id);
+                if (j->pass) pass_run(j->pass, j->c->vtcm + HTP_TILE, team, j->id);
+                else layer(j->layer, j->reps, j->c->vtcm + HTP_TILE, j->id);
                 meet(team, j->id);
             }
             __atomic_store_n(&team->quit, 1, __ATOMIC_RELEASE);
@@ -248,7 +254,7 @@ AEEResult q4npu_layer(
         l.team.n = threads, l.y = (hf *) y;
         if (kind != 3) to_hf(delta ? d.x : kind == 2 ? a.x : f.x, l.x, D * l.T);
         hmx_unit_scale(c->vtcm);
-        for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .layer = &l };
+        for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .layer = &l, .team = &l.team };
         r = start(j, threads + 1);
         *cycles = l.cycles, *us = l.us;
         hf * end = l.y + D * l.T;
@@ -272,4 +278,93 @@ AEEResult q4npu_layer(
     free(room), free(l.x), free(l.prev);
     HAP_mmap_put(fd);
     return r;
+}
+
+// ---- 全体 ----
+static struct {
+    int fd[LAY_LAYERS], kv_fd[LAY_LAYERS / 4], ready;
+    void *w[2], *kv, *ngram;   // 張ってある層 (番号の偶奇で分ける) と、QSA の層の KV
+    size_t w_size[2], kv_size;
+    void * room;
+    Pass p;
+} all;
+static void * attach(int fd, size_t size, int prot) {
+    if (fd < 0) return 0;
+    void * p = HAP_mmap2(0, size, prot, 0, fd, 0);
+    return p == (void *) -1 ? 0 : p;
+}
+static void detach(void ** p, size_t size) {
+    if (*p) HAP_munmap2(*p, size);
+    *p = 0;
+}
+static const uint8_t * open_layer(void * ctx, int il) {
+    (void) ctx;
+    const int k = il & 1;
+    detach(&all.w[k], all.w_size[k]);
+    if (lay_is_qsa(il)) {
+        detach(&all.kv, all.kv_size);
+        if (!(all.kv = attach(all.kv_fd[il / 4], all.kv_size, HAP_PROT_READ | HAP_PROT_WRITE))) return 0;
+        all.p.kv = all.kv;
+    }
+    return all.w[k] = attach(all.fd[il], all.w_size[k] = lay_layer_size(il), HAP_PROT_READ);
+}
+static void all_free(void) {
+    for (int k = 0; k < 2; k++) detach(&all.w[k], all.w_size[k]);
+    detach(&all.kv, all.kv_size), detach(&all.ngram, LAY_N_END);
+    free(all.p.state), free(all.p.x), free(all.p.y), free(all.p.past), free(all.room);
+    memset(&all, 0, sizeof all);
+}
+AEEResult q4npu_start(remote_handle64 h, const int * fds, int n, int n_ctx) {
+    (void) h;
+    if (n != LAY_LAYERS + LAY_LAYERS / 4 + 1 || n_ctx < 8 || n_ctx % 8) return -1;
+    all_free();
+    memcpy(all.fd, fds, sizeof all.fd), memcpy(all.kv_fd, fds + LAY_LAYERS, sizeof all.kv_fd);
+    all.kv_size = lay_kv_size(n_ctx);
+    Pass * p = &all.p;
+    p->open = open_layer, p->n_ctx = n_ctx, p->moe = &moe_work, p->gate = &delta_gate, p->qsa = &qsa;
+    p->state = memalign(128, LAY_S_END), p->x = memalign(128, 2 * D * LAY_T), p->y = memalign(128, 2 * D * LAY_T);
+    p->past = memalign(128, (size_t) 2 * (9 + PASS_STEP) * HS * D), all.room = memalign(128, qsa_room(n_ctx));
+    p->ngram = all.ngram = attach(fds[n - 1], LAY_N_END, HAP_PROT_READ);
+    if (!p->state || !p->x || !p->y || !p->past || !all.room || !p->ngram) return all_free(), -2;
+    memset(p->state, 0, LAY_S_END);
+    qsa_work(&qsa, all.room, n_ctx);
+    all.ready = 1;
+    return 0;
+}
+AEEResult q4npu_sum(remote_handle64 h, int il, uint64 * total) {
+    (void) h;
+    if (!all.ready || il < 0 || il >= LAY_LAYERS) return -1;
+    const uint32_t * w = (const uint32_t *) open_layer(0, il);
+    if (!w) return -2;
+    uint64 s = 0;
+    const int n = lay_layer_size(il) / 4;
+    for (int i = 0; i < n; i++) {
+        if (i % 1024 == 0) Q6_dcfetch_A((void *) (w + i));
+        s += w[i];
+    }
+    *total = s;
+    return 0;
+}
+AEEResult q4npu_pass(remote_handle64 h, int P, int T, int layers, int threads, int plain, const unsigned char * emb, int en, const unsigned char * words,
+    int wn, const unsigned char * rot, int rn, unsigned char * res, int sn, uint64 * us, int un) {
+    static Team team;
+    Ctx * c = (Ctx *) (uintptr_t) h;
+    Pass * p = &all.p;
+    if (!all.ready || !c->vtcm || threads < 1 || threads > TEAM_MAX || T < 1 || T > LAY_T || layers < 1 || layers > LAY_LAYERS || P < 0 || P + T > p->n_ctx)
+        return -1;
+    if (en != 2 * D * T || wn != en || rn != (3 + T) * 64 * 4 || sn != en * HS || un != 6
+        || ((uintptr_t) emb | (uintptr_t) words | (uintptr_t) rot | (uintptr_t) res) % 128)
+        return -3;
+    if (moe_tiles(T, threads) > VTCM / HTP_TILE - 1 || ngram_tiles(PASS_STEP, threads) > VTCM / HTP_TILE - 1) return -4;
+    memset(&team, 0, sizeof team);
+    team.n = threads, team.plain = plain;
+    p->P = P, p->T = T, p->layers = layers, p->failed = 0;
+    p->emb = (const hf *) emb, p->words = (const hf *) words, p->rot = (const float *) rot, p->res = (hf *) res;
+    memset(p->us, 0, sizeof p->us);
+    hmx_unit_scale(c->vtcm);
+    Job j[TEAM_MAX + 1];
+    for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .pass = p, .team = &team };
+    const int r = start(j, threads + 1);
+    memcpy(us, p->us, sizeof p->us);
+    return r ? r : p->failed ? -5 : 0;
 }

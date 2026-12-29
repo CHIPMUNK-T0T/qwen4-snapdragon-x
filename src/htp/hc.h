@@ -49,6 +49,10 @@ static inline void inj_open(const uint8_t * src, uint8_t * dst) {
         }
     }
 }
+static inline void hc_add(hf * r, const hf * y, float c) {   // 残差1本に c * y を足す
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), k = splat_hf(c);
+    for (int i = 0; i < D; i += 64) STORE(r + i) = Q6_Vhf_equals_Wqf32(addw(mulw(LOAD(y + i), k), mulw(LOAD(r + i), one)));
+}
 // 2トークン分: y を足し、正規化して、入力のタイルに置く。w: 正規化の重み / 4 [4][D]
 static inline void hc_pair(hf * res, const hf * y, const hf * inj, int two, const hf * w, uint8_t * act) {
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);

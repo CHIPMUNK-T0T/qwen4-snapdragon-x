@@ -22,7 +22,7 @@ typedef struct Slot {
     int k;
 } __attribute__((aligned(128))) Slot;
 struct Team {
-    int n, served;   // served: HMX のスレッドがあるか。無ければ、頼んだ側がその場で計算する (シミュレーター)
+    int n, served, plain;   // served: HMX のスレッドがあるか。無ければ、頼んだ側がその場で計算する (シミュレーター)。plain: DMA を使わない
     int next, in, turn, quit;
     Slot slot[TEAM_MAX][SLOTS];
     DmaJob dma[TEAM_MAX][RAWS];   // VTCM に置かないこと
@@ -101,13 +101,16 @@ typedef struct {
     DmaJob *jobs, *tail;
     uint8_t * raw;   // RAWS * RAW_TILES タイル
     int asked, taken;
+    const uint8_t * from[RAWS];   // DMA を使わないとき
+    int bytes[RAWS];
 } Feed;
-static inline Feed feed_of(Team * t, int id, uint8_t * raw) { return (Feed) { t->dma[id], 0, raw, 0, 0 }; }
+static inline Feed feed_of(Team * t, int id, uint8_t * raw) { return (Feed) { .jobs = t->dma[id], .raw = raw }; }
 static inline void feed_ask(Feed * f, const Team * t, const uint8_t * w, int bytes) {
     const int r = f->asked++ % RAWS;
     uint8_t * to = f->raw + r * RAW_TILES * HTP_TILE;
-    if (!t->served) {   // シミュレーター
-        memcpy(to, w, bytes);
+    if (!t->served || t->plain) {   // L2 に頼んでおき、受け取るときに写す
+        Q6_l2fetch_AP((void *) w, (uint64_t) 128 << 32 | 128u << 16 | (unsigned) bytes / 128);
+        f->from[r] = w, f->bytes[r] = bytes;
         return;
     }
     dma_push(f->tail, &f->jobs[r], w, to, bytes);
@@ -115,6 +118,9 @@ static inline void feed_ask(Feed * f, const Team * t, const uint8_t * w, int byt
 }
 static inline const uint8_t * feed_take(Feed * f, const Team * t) {
     const int r = f->taken++ % RAWS;
-    if (t->served) dma_wait(&f->jobs[r]);
-    return f->raw + r * RAW_TILES * HTP_TILE;
+    uint8_t * to = f->raw + r * RAW_TILES * HTP_TILE;
+    if (t->served && !t->plain) dma_wait(&f->jobs[r]);
+    else
+        for (int i = 0; i < f->bytes[r]; i += 128) *(HVX_Vector *) (to + i) = LOAD(f->from[r] + i);
+    return to;
 }
