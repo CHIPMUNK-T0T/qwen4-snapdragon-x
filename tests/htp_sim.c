@@ -17,9 +17,8 @@ int main(int argc, char ** argv) {
     if (!p || fread(p, 1, n, f) != n) return printf("FAIL cannot read the vectors\n"), 1;
     if (argc > 2) {   // 実機の速さの測定に使う仕事 (tools/htp/device/work.h) が、止まらずに終わるかだけを見る
         for (int w = 0; w < W_COUNT; w++)
-            if (w == W_DELTA) continue;   // 1層全体は長くかかる。中身は htp_check で確かめている
-            else if (work(w, 1, p, room, (uint8_t *) v) <= 0) return printf("FAIL work %d\n", w), 1;
-        return printf("ok   %d kinds of work for the device\n", W_COUNT - 1), 0;
+            if (work(w, 1, p, room, (uint8_t *) v) <= 0) return printf("FAIL work %d\n", w), 1;
+        return printf("ok   %d kinds of work for the device\n", W_COUNT), 0;
     }
     static char log[4096];
     const int bad = htp_check(p, n, (uint8_t *) v, log, sizeof log);

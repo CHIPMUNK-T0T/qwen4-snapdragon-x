@@ -177,9 +177,10 @@ static inline void state_out(const uint8_t * tiles, hf * s) {
         }
 }
 typedef struct {   // 32トークン分の q と k。タイルが VTCM に続けて並ぶ
-    uint8_t q[GT * HTP_TILE], k[GT * HTP_TILE], kt[GT * HTP_TILE], kk[HTP_TILE], qk[HTP_TILE];   // kt: k の行と列を入れ替えたもの。kk: k・k、qk: q・k
+    uint8_t q[GT * HTP_TILE], k[GT * HTP_TILE], kt[GT * HTP_TILE], qk[HTP_TILE],
+        kk[HTP_TILE];   // q と k、qk と kk は、この順に並べる (1回でまとめて頼む)。kt: k の行と列を入れ替えたもの。kk: k・k、qk: q・k
 } DeltaKeys;
-static inline void delta_keys(const hf * q, const hf * k, int T, DeltaKeys * o) {   // T は 32 まで
+static inline void delta_keys(const hf * q, const hf * k, int T, DeltaKeys * o, Team * team, int id) {   // T は 32 まで。qk と kk は、頼むだけで待たない
     gather_tiles(q, GD, 0, T, o->q, GT);
     gather_tiles(k, GD, 0, T, o->k, GT);
     for (int c = 0; c < GT; c += 2) {
@@ -188,23 +189,20 @@ static inline void delta_keys(const hf * q, const hf * k, int T, DeltaKeys * o) 
         transpose(a);
         for (int i = 0; i < 32; i++) ((HVX_Vector *) (o->kt + c * HTP_TILE))[i] = a[i];
     }
-    hmx_mul(o->k, o->kt, GT, o->kk);
-    hmx_mul(o->q, o->kt, GT, o->qk);
+    mul_ask(team, id, (Mul) { o->q, o->kt, o->qk, GT, GT, 2, 1, 1 });
 }
 typedef struct {   // delta_block の作業場所。VTCM
-    uint8_t sk[GT * HTP_TILE], sq[GT * HTP_TILE], ce[GT * HTP_TILE], e[GT * HTP_TILE], last[GT * HTP_TILE], c[HTP_TILE], cn[HTP_TILE], up[HTP_TILE];
+    uint8_t sq[GT * HTP_TILE], sk[GT * HTP_TILE], ce[GT * HTP_TILE], e[GT * HTP_TILE], last[GT * HTP_TILE], c[HTP_TILE], cn[HTP_TILE],
+        up[GS * HTP_TILE];   // sq と sk は、この順に並べる
     hf row[2][32 * GD], er[32 * GD];
     HVX_Vector o[32][4];
 } DeltaWork;
 // 状態 S (state_in のタイル) を T (32 まで) トークン分進め、読み出した値 (正規化と z の sigmoid を済ませたもの) を y [T][GD] に書く
 // 最後は必ず S + (S*dm + 積) の順。(S + S*dm) + 積 だと、1 に近い減衰が fp16 の丸めで消える。途中も qf32 で持つ (qf16 は fp16 より粗い)
 static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val, const hf * z, const float * beta, const float * dm, const float * gnorm, int T,
-    hf * y, DeltaWork * w, const SiluTable * sig) {
+    hf * y, DeltaWork * w, const SiluTable * sig, Team * team, int id) {
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), minus = Q6_V_vsplat_R(0x80000000), zero = Q6_V_vzero();
-    for (int j = 0; j < GT; j++) {
-        hmx_mul(g->k, S + j * GT * HTP_TILE, GT, w->sk + j * HTP_TILE);
-        hmx_mul(g->q, S + j * GT * HTP_TILE, GT, w->sq + j * HTP_TILE);
-    }
+    Slot * read = mul_ask(team, id, (Mul) { g->q, S, w->sq, GT, GT, 2, GT, GT });   // sq と sk
     // R の行を順に作り、k・k と q・k に掛ける。cn: e を解くときの係数 (符号は反対)、c: 出力の係数
     float D[32], m = 0;
     hf cn[32 * 32] __attribute__((aligned(128)));   // 1つずつ読む方の写し (VTCM は1つずつ読むと遅い)
@@ -225,11 +223,12 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
             Q6_Vqf32_vmpy_VsfVsf(SF(Q6_V_hi_W(a)), Q6_V_vxor_VV(R[t + 1], minus)), Q6_Vqf32_vmpy_VsfVsf(SF(Q6_V_lo_W(a)), Q6_V_vxor_VV(R[t], minus)));
         ((HVX_Vector *) w->cn)[t / 2] = ((HVX_Vector *) cn)[t / 2] = Q6_Vhf_equals_Wqf32(c);
     }
+    slot_finish(team, read);
     tiles_to_rows(w->sk, 1, T, w->row[0]);
     for (int from = 0; from < T; from += STEP) {   // STEP トークンより前の e の分は、HMX でまとめて引く
         if (from) {
             gather_tiles(w->er, GD, 0, from, w->e, GT);
-            for (int j = 0; j < GT; j++) hmx_mul(w->cn, w->e + j * HTP_TILE, 1, w->ce + j * HTP_TILE);
+            slot_finish(team, mul_ask(team, id, (Mul) { w->cn, w->e, w->ce, 1, 1, 1, GT, GT }));
             tiles_to_rows(w->ce, 1, min_i(T, from + STEP), w->row[1]);
         }
         for (int t = from; t < min_i(T, from + STEP); t++) {
@@ -249,7 +248,18 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
     }
     // 出力
     gather_tiles(w->er, GD, 0, T, w->e, GT);
-    for (int j = 0; j < GT; j++) hmx_mul(w->c, w->e + j * HTP_TILE, 1, w->ce + j * HTP_TILE);
+    Slot * sum = mul_ask(team, id, (Mul) { w->c, w->e, w->ce, 1, 1, 1, GT, GT });
+    // 状態に足す積。出力を計算している間に済ませてもらう
+    float r[32] __attribute__((aligned(128)));
+    *(HVX_Vector *) r = last;
+    for (int t = 0; t < T; t++) {
+        HVX_Vector * e = (HVX_Vector *) (w->er + t * GD);
+        const HVX_Vector c = splat_hf(r[t]);
+        e[0] = Q6_Vhf_equals_Wqf32(mulw(e[0], c)), e[1] = Q6_Vhf_equals_Wqf32(mulw(e[1], c));
+    }
+    gather_tiles(w->er, GD, 0, T, w->last, GT);
+    Slot * change = mul_ask(team, id, (Mul) { g->kt, w->last, w->up, 1, 1, GT, GT, GT });
+    slot_finish(team, sum);
     tiles_to_rows(w->sq, 1, T, w->row[0]);
     tiles_to_rows(w->ce, 1, T, w->row[1]);
     HVX_VectorPair gn[2];
@@ -282,35 +292,31 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
         STORE(y + t * GD) = y0[0], STORE(y + t * GD + 64) = y0[1];
     }
     // 状態
-    float r[32] __attribute__((aligned(128)));
-    *(HVX_Vector *) r = last;
-    for (int t = 0; t < T; t++) {
-        HVX_Vector * e = (HVX_Vector *) (w->er + t * GD);
-        const HVX_Vector c = splat_hf(r[t]);
-        e[0] = Q6_Vhf_equals_Wqf32(mulw(e[0], c)), e[1] = Q6_Vhf_equals_Wqf32(mulw(e[1], c));
-    }
-    gather_tiles(w->er, GD, 0, T, w->last, GT);
+    slot_finish(team, change);
     const HVX_Vector d = splat_hf(m);
     for (int j = 0; j < GT; j++)
         for (int c = 0; c < GT; c++) {
-            hmx_mul(g->kt + c * HTP_TILE, w->last + j * HTP_TILE, 1, w->up);
-            HVX_Vector *s = (HVX_Vector *) (S + (j * GT + c) * HTP_TILE), *u = (HVX_Vector *) w->up;
+            HVX_Vector *s = (HVX_Vector *) (S + (j * GT + c) * HTP_TILE), *u = (HVX_Vector *) (w->up + (c * GT + j) * HTP_TILE);
             for (int i = 0; i < 16; i++) s[i] = Q6_Vhf_equals_Wqf32(addw(addw(mulw(s[i], d), mulw(u[i], one)), mulw(s[i], one)));
         }
 }
 
 // ---- 1層 ----
-// トークンごと、ヘッドごとの beta (書き込みの強さ) と dm (減衰 - 1)。vtcm: KD + 2 * 組の数 タイル
-static inline void delta_gates(const Delta * m, const uint8_t * act, int T, DeltaGate * g, const DeltaTable * tab, uint8_t * vtcm) {
+// トークンごと、ヘッドごとの beta (書き込みの強さ) と dm (減衰 - 1)。p: 2 * 組の数 タイル、wgt: このスレッドの枠
+static inline void delta_gates(
+    const Delta * m, const uint8_t * act, int T, DeltaGate * g, const DeltaTable * tab, uint8_t * p, uint8_t * wgt, Team * team, int id) {
     const int G = groups_of(T);
-    uint8_t *wgt = vtcm, *p = wgt + KD * HTP_TILE;
-    for (int s = 0; s < 2; s++) {
-        bf16_to_tiles(m->ba + s * 32 * D, D, wgt, KD);
-        for (int i = 0; i < G; i++) hmx_mul(act + i * KD * HTP_TILE, wgt, KD, p + (s * G + i) * HTP_TILE);
+    for (int s; (s = grab(team)) < 2;) {
+        uint8_t * d = wgt;
+        Slot * o = slot_next(team, id, &d);
+        bf16_to_tiles(m->ba + s * 32 * D, D, d, KD);
+        o->mul = (Mul) { act, d, p + s * G * HTP_TILE, KD, ACT_TILES, G, 1, 1 };
+        slot_post(team, o);
     }
+    meet(team, id);
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), dt = LOAD(m->dt), a = LOAD(m->a), far = splat_sf(-4);
     static const float c[4] = { 1, -1.0f / 2, 1.0f / 3, -1.0f / 4 };
-    for (int i = 0; i < G; i++) {
+    for (int i; (i = grab(team)) < G;) {
         HVX_Vector b[32], d[32];
         for (int t = 0; t < 32; t += 2) {
             const HVX_VectorPair be = mulw(sigmoid_hf(((const HVX_Vector *) (p + i * HTP_TILE))[t / 2], &tab->sig), one);
@@ -329,72 +335,140 @@ static inline void delta_gates(const Delta * m, const uint8_t * act, int T, Delt
         transpose(b), transpose(d);
         for (int v = 0; v < 32; v++) STORE(g->beta[i][v]) = b[v], STORE(g->dm[i][v]) = d[v];
     }
+    meet(team, id);
 }
-// VTCM の作業場所の大きさ (タイルの数)。入力のタイルは含まない
-static inline int delta_tiles(int T) {
-    return KO + groups_of(T) * (KO + 24 + 32 + (int) (sizeof(DeltaKeys) / HTP_TILE)) + GS + (int) (sizeof(DeltaWork) / HTP_TILE) + 8;
+// 重みを切る単位: IN_STRIPS は1つのヘッドの組が使う 32列の帯の数 (q、k、v が2つ、z が2つ)。CORE_TILES: 出力の行列積の入力 (64タイルごとに、合計の 2タイルが付く)
+enum { IN_STRIPS = 6 * GT, STRIP = KD * Q4T_BYTES, CORE_TILES = KO / KD * ACT_TILES };
+static inline const uint8_t * in_strip(const Delta * m, int h, int s) {
+    const int from[6] = { h * GD, GQ + h * GD, 2 * GQ + h * GD, 2 * GQ + (h + GK) * GD, GC + h * GD, GC + (h + GK) * GD };
+    return m->qkvz + (size_t) (from[s / GT] / 32 + s % GT) * STRIP;
 }
-// act: 入力のタイル。state [GV][GD][GD]、hist [3][GC] (畳み込む前の値。古い順) を T トークン分進め、y [T][D] に書く
-// 照合を短く済ませるため、ヘッドの組 h0〜h1-1 (GK 個のうち) と、出力の 32列ごとの組 s0〜s1-1 (KD 個のうち。偶数) だけを計算できる
-static inline void delta_net(const Delta * m, const uint8_t * act, int T, hf * state, hf * hist, int h0, int h1, int s0, int s1, hf * y, DeltaGate * gate,
-    uint8_t * vtcm, const DeltaTable * tab) {
-    const int G = groups_of(T), pad = T + (T & 1), in = KD * Q4T_BYTES;
-    uint8_t *core = vtcm, *wgt = core + (size_t) G * KO * HTP_TILE, *tiles = wgt + KO * HTP_TILE;   // core [組][KO]
-    hf * room = (hf *) (tiles + (size_t) G * 24 * HTP_TILE);
-    uint8_t * S = (uint8_t *) room;
+// VTCM の使い方 (T = 256、4スレッドで 3,948 タイル。全部で 4,096)。head_tiles: 1スレッドの作業場所
+static inline int head_tiles(int G) {
+    const int a = G * (IN_STRIPS + GT + (int) (sizeof(DeltaKeys) / HTP_TILE)) + 1 + GS + (int) (sizeof(DeltaWork) / HTP_TILE), b = SLOTS * (CORE_TILES + 2 * G);
+    return a > b ? a : b;
+}
+static inline int delta_tiles(int T, int threads) {
+    const int G = groups_of(T);
+    return G * (ACT_TILES + CORE_TILES) + 32 + threads * (SLOTS * SLOT_TILES + RAWS * RAW_TILES + head_tiles(G));
+}
+typedef struct {
+    const Delta * m;
+    const DeltaGate * gate;
+    const DeltaTable * tab;
+    hf *state, *hist, *y;
+    uint8_t * core;   // [組][CORE_TILES]
+    int T, G;
+} DeltaRun;
+static inline void copy_rows(const hf * from, int gap, hf * to, int step) {   // 3行の1ヘッド分。VTCM は、1つずつ読むと遅い
+    for (int t = 0; t < 3; t++)
+        for (int i = 0; i < GD; i += 64) STORE(to + t * step + i) = LOAD(from + t * gap + i);
+}
+// ヘッドの組 h (値のヘッド h と h + GK) を T トークン分進める。tiles: 重みとの積 [IN_STRIPS][組]。使い終わった所を、行の形の置き場所に使い回す
+static inline void delta_heads(const DeltaRun * r, int h, uint8_t * tiles, Team * team, int id) {
+    const int G = r->G, T = r->T, from[4] = { h * GD, GQ + h * GD, 2 * GQ + h * GD, 2 * GQ + (h + GK) * GD };
+    const size_t part = (size_t) GT * G * HTP_TILE;   // 1ヘッド、T トークン分。タイルでも行でも同じ大きさ
+    uint8_t * S = tiles + IN_STRIPS / GT * part;
     DeltaWork * block = (DeltaWork *) (S + GS * HTP_TILE);
     DeltaKeys * keys = (DeltaKeys *) (block + 1);
-    hf *raw = (hf *) (keys + G), *q = raw + (3 + pad) * GD, *k = q + pad * GD, *val = k + pad * GD, *z = val + pad * GD, *o = z + pad * GD;
-    delta_gates(m, act, T, gate, tab, wgt);
-    if (h1 - h0 < GK) memset(core, 0, (size_t) G * KO * HTP_TILE);
-    for (int h = h0; h < h1; h++) {
-        // このヘッドの組が使う列: q、k、v が2つ、z が2つ
-        const int from[6] = { h * GD, GQ + h * GD, 2 * GQ + h * GD, 2 * GQ + (h + GK) * GD, GC + h * GD, GC + (h + GK) * GD };
-        fetch(m->qkvz + from[0] / 32 * in, in);
-        for (int s = 0; s < 6 * GT; s++) {
-            if (s + 1 < 6 * GT) fetch(m->qkvz + (size_t) (from[(s + 1) / GT] / 32 + (s + 1) % GT) * in, in);
-            q4t_to_tiles(m->qkvz + (size_t) (from[s / GT] / 32 + s % GT) * in, wgt, KD);
-            for (int i = 0; i < G; i++) hmx_mul(act + i * KD * HTP_TILE, wgt, KD, tiles + (size_t) (s * G + i) * HTP_TILE);
+    hf *raw = (hf *) (keys + G), *z = (hf *) tiles;   // raw [3 + T][GD]。後で出力を置く
+    for (int c = 0; c < 4; c++) {
+        const int v = h + (c == 3 ? GK : 0);
+        hf *x = (hf *) (tiles + c * part), *s = r->state + (size_t) v * GD * GD, *past = r->hist + from[c];
+        if (c == 0 || c == 2) fetch((const uint8_t *) (r->state + (size_t) (h + c / 2 * GK) * GD * GD), 2 * GD * GD);   // もうすぐ使う状態
+        copy_rows(past, GC, raw, GD);
+        tiles_to_rows(tiles + c * part, G, T, raw + 3 * GD);
+        copy_rows(raw + T * GD, GD, past, GC);
+        delta_conv(raw, r->m->conv + from[c], T, x, &r->tab->silu);
+        if (c < 2) {
+            delta_unit(x, T);
+            if (c == 0) continue;
+            for (int i = 0; i < G; i++) delta_keys((const hf *) tiles + i * 32 * GD, x + i * 32 * GD, min_i(32, T - i * 32), keys + i, team, id);
+            slots_done(team, id);
+            continue;
         }
-        for (int c = 0; c < 4; c++) {
-            const int v = h + (c == 3 ? GK : 0);
-            for (int t = 0; t < 3; t++) memcpy(raw + t * GD, hist + t * GC + from[c], GD * sizeof(hf));
-            tiles_to_rows(tiles + (size_t) c * GT * G * HTP_TILE, G, T, raw + 3 * GD);
-            for (int t = 0; t < 3; t++) memcpy(hist + t * GC + from[c], raw + (T + t) * GD, GD * sizeof(hf));
-            hf * x = c == 0 ? q : c == 1 ? k : val;
-            delta_conv(raw, m->conv + from[c], T, x, &tab->silu);
-            if (c < 2) {
-                delta_unit(x, T);
-                if (c == 1)
-                    for (int i = 0; i < G; i++) delta_keys(q + i * 32 * GD, k + i * 32 * GD, min_i(32, T - i * 32), keys + i);
-                continue;
-            }
-            tiles_to_rows(tiles + (size_t) (c + 2) * GT * G * HTP_TILE, G, T, z);
-            hf * s = state + (size_t) v * GD * GD;
-            state_in(s, S);
-            for (int i = 0; i < G; i++) {
-                const int t = i * 32, at = t * GD;
-                delta_block(S, keys + i, val + at, z + at, gate->beta[i][v], gate->dm[i][v], m->gnorm, min_i(32, T - t), o + at, block, &tab->sig);
-            }
-            state_out(S, s);
-            for (int i = 0; i < G; i++) gather_tiles(o + i * 32 * GD, GD, 0, min_i(32, T - i * 32), core + (size_t) (i * KO + v * GT) * HTP_TILE, GT);
+        tiles_to_rows(tiles + (c + 2) * part, G, T, z);
+        state_in(s, S);
+        for (int i = 0; i < G; i++) {
+            const int at = i * 32 * GD;
+            delta_block(S, keys + i, x + at, z + at, r->gate->beta[i][v], r->gate->dm[i][v], r->m->gnorm, min_i(32, T - i * 32), raw + at, block, &r->tab->sig,
+                team, id);
         }
+        state_out(S, s);
+        const int to = v * GT + v * GT / KD * (ACT_TILES - KD);
+        for (int i = 0; i < G; i++) gather_tiles(raw + i * 32 * GD, GD, 0, min_i(32, T - i * 32), r->core + (size_t) (i * CORE_TILES + to) * HTP_TILE, GT);
     }
-    const int half = KO / 2 * Q4T_BYTES;
-    for (int s = s0; s < s1; s += 2) {
+}
+static inline void then_rows(Slot * s, Team * t) {   // 出力のタイル [2][組] を、行にして書く (s->k: 列の組)
+    const DeltaRun * r = s->h;
+    (void) t;
+    for (int i = 0; i < r->T; i += 2) {
+        const uint8_t * a = s->mul.out + (i / 32 - r->G) * HTP_TILE + i % 32 * 64;
+        const HVX_VectorPair p = Q6_W_vdeal_VVR(*(const HVX_Vector *) (a + r->G * HTP_TILE), *(const HVX_Vector *) a, -2);
+        STORE(r->y + i * D + s->k * 32) = Q6_V_lo_W(p);
+        if (i + 1 < r->T) STORE(r->y + (i + 1) * D + s->k * 32) = Q6_V_hi_W(p);
+    }
+}
+// 1層分。全スレッドが同じ引数で呼ぶ (id だけが違う)。x [T][D] から、state [GV][GD][GD]、hist [3][GC] (畳み込む前の値。古い順) を T トークン分進め、y [T][D] に書く
+// 照合を短く済ませるため、ヘッドの組 h0〜h1-1 (GK 個のうち) と、出力の 32列ごとの組 s0〜s1-1 (KD 個のうち。偶数) だけを計算できる
+static inline void delta_net(const Delta * m, const hf * x, int T, hf * state, hf * hist, int h0, int h1, int s0, int s1, hf * y, DeltaGate * gate,
+    uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
+    const int G = groups_of(T), n = team->n;
+    uint8_t *act = vtcm, *core = act + (size_t) G * ACT_TILES * HTP_TILE, *ones = core + (size_t) G * CORE_TILES * HTP_TILE;
+    uint8_t *wgt = ones + (size_t) (32 + id * (SLOTS * SLOT_TILES + RAWS * RAW_TILES + head_tiles(G))) * HTP_TILE, *raw = wgt + SLOTS * SLOT_TILES * HTP_TILE,
+            *tiles = raw + RAWS * RAW_TILES * HTP_TILE;
+    const DeltaRun r = { m, gate, tab, state, hist, y, core, T, G };
+    Feed f = feed_of(team, id, raw);
+    meet(team, id);
+    if (id == 0) sum_weights(ones);
+    meet(team, id);
+    for (int g; (g = grab(team)) < G;) {
+        const int k = min_i(32, T - g * 32);
+        const hf * from = x + g * 32 * D;
+        fetch((const uint8_t *) from, D * k), fetch((const uint8_t *) from + D * k, D * k);
+        gather_input(from, 0, k, act + g * ACT_TILES * HTP_TILE, ones, team, id);
+    }
+    meet(team, id);
+    delta_gates(m, act, T, gate, tab, core, wgt, team, id);
+    if (h1 - h0 < GK && id == 0) memset(core, 0, (size_t) G * CORE_TILES * HTP_TILE);
+    meet(team, id);
+    // どの組も同じ大きさなので、番号の順に割り当てる。重みは、次の組の分まで先に頼む
+    const int mine = (h1 - h0 - id + n - 1) / n;
+    for (int j = 0, next = 0; j < mine; j++) {
+        for (int s = 0; s < IN_STRIPS; s++) {
+            for (; next < min_i(mine * IN_STRIPS, j * IN_STRIPS + s + RAWS); next++)
+                feed_ask(&f, team, in_strip(m, h0 + id + next / IN_STRIPS * n, next % IN_STRIPS), STRIP);
+            uint8_t * d = wgt;
+            Slot * o = slot_next(team, id, &d);
+            const int k = open_strip(feed_take(&f, team), 0, KD, d);
+            o->mul = (Mul) { act, d, tiles + (size_t) s * G * HTP_TILE, k, ACT_TILES, G, 1, 1 };
+            slot_post(team, o);
+        }
+        slots_done(team, id);
+        delta_heads(&r, h0 + id + j * n, tiles, team, id);
+    }
+    meet(team, id);
+    for (int i; (i = grab(team)) < 2 * G;) {   // core の 32個ずつの合計
+        uint8_t * a = core + (size_t) i * ACT_TILES * HTP_TILE;
+        mul_ask(team, id, (Mul) { a, ones, a + KD * HTP_TILE, 32, 32, 2, 1, 1 });
+    }
+    meet(team, id);
+    // 出力。1つの仕事は 64列で、重みは 64タイルが4つ。結果の置き場所は、2つを交互に使う
+    const int pairs = ((s1 - s0) / 2 - id + n - 1) / n;
+    for (int j = 0, next = 0; j < pairs; j++) {
+        uint8_t * out = tiles + (size_t) (SLOTS * CORE_TILES + j % 2 * 2 * G) * HTP_TILE;
         for (int c = 0; c < 2; c++) {
+            Slot * o = slot_take(team, id);
+            uint8_t * d = tiles + (o - team->slot[id]) * CORE_TILES * HTP_TILE;
             for (int i = 0; i < 2; i++) {
-                const uint8_t * w = m->out + (size_t) ((s + c) * 2 + i) * half;
-                if (s + 2 < s1 || c + i < 2) fetch(w + half, half);
-                q4t_to_tiles(w, wgt + i * KO / 2 * HTP_TILE, KO / 2);
+                for (; next < min_i(pairs * 4, j * 4 + c * 2 + i + RAWS); next++)
+                    feed_ask(&f, team, m->out + (size_t) ((s0 + 2 * (id + next / 4 * n)) * 2 + next % 4) * STRIP, STRIP);
+                open_strip(feed_take(&f, team), 0, KD, d + i * ACT_TILES * HTP_TILE);
             }
-            for (int i = 0; i < G; i++) hmx_mul(core + (size_t) i * KO * HTP_TILE, wgt, KO, tiles + (c * G + i) * HTP_TILE);
-        }
-        for (int t = 0; t < T; t += 2) {
-            const uint8_t * a = tiles + t / 32 * HTP_TILE + t % 32 * 64;
-            const HVX_VectorPair p = Q6_W_vdeal_VVR(*(const HVX_Vector *) (a + G * HTP_TILE), *(const HVX_Vector *) a, -2);
-            STORE(y + t * D + s * 32) = Q6_V_lo_W(p);
-            if (t + 1 < T) STORE(y + (t + 1) * D + s * 32) = Q6_V_hi_W(p);
+            o->mul = (Mul) { core, d, out + c * G * HTP_TILE, CORE_TILES, CORE_TILES, G, 1, 1 };
+            if (c) o->then = then_rows, o->h = (void *) &r, o->k = s0 + 2 * (id + j * n);
+            slot_post(team, o);
         }
     }
+    meet(team, id);
 }

@@ -98,38 +98,16 @@ static inline void moe_plan(const Moe * m, int T, int e0, int e1, MoeWork * k) {
             k->piece[k->pieces] = (Piece) { x, k->pieces % 2 * PIECE_T / 32, k->at + a, k->w + a, min_i(PIECE_T, start[e + 1] - a) };
     }
 }
-enum { GU_TILES = (MID_TILES + KF) * PIECE_T / 32, RAW_TILES = PART_TILES * Q4T_BYTES / HTP_TILE };
+enum { GU_TILES = (MID_TILES + KF) * PIECE_T / 32 };
 static inline int act_groups(int T) { return groups_of(T) > 2 * PIECE_T / 32 ? groups_of(T) : 2 * PIECE_T / 32; }
 // VTCM の使い方 (T = 512、4スレッドで 4,088 タイル。全部で 4,096)
 static inline int moe_tiles(int T, int threads) {
     return groups_of(T) * 2 * KD + act_groups(T) * ACT_TILES + 2 * GU_TILES + 32 + threads * (SLOTS * SLOT_TILES + RAWS * RAW_TILES);
 }
-// 自分の仕事 i から先の重みを、RAWS 個まで先に頼んでおく。4bit は DMA で VTCM へ、8bit (共有 Expert だけ) は L2 へ
-typedef struct {
-    int next;   // 次に頼む仕事
-    DmaJob * tail;
-} Feed;
-static inline int raw_of(int i, int threads) { return i / threads % RAWS; }
-static inline void feed(Feed * f, int i, const MoeWork * k, Team * team, DmaJob * jobs, uint8_t * raw) {
-    for (; f->next < k->pieces * PARTS && f->next < i + RAWS * team->n; f->next += team->n) {
-        const Piece * p = &k->piece[f->next / PARTS];
-        const int r = raw_of(f->next, team->n);
-        const uint8_t * w = part_weight(p, f->next % PARTS);
-        if (p->e.wide) fetch(w, part_bytes(p));
-        else if (!team->served) memcpy(raw + r * RAW_TILES * HTP_TILE, w, part_bytes(p));   // シミュレーター
-        else {
-            dma_push(f->tail, &jobs[r], w, raw + r * RAW_TILES * HTP_TILE, part_bytes(p));
-            f->tail = &jobs[r];
-        }
-    }
-}
 // 行 at[] (0 なら先頭から) を集めてタイルに並べ、32個ずつの合計を頼む
 static inline void gather_input(const hf * x, const int16_t * at, int n, uint8_t * to, const uint8_t * ones, Team * team, int id) {
-    uint8_t * unused = to;
     gather_tiles(x, D, at, n, to, KD);
-    Slot * s = slot_next(team, id, &unused);
-    s->mul = (Mul) { to, ones, to + KD * HTP_TILE, 32, 32, 2, 1, 1 };
-    slot_post(team, s);
+    mul_ask(team, id, (Mul) { to, ones, to + KD * HTP_TILE, 32, 32, 2, 1, 1 });
 }
 // 1層分。全スレッドが同じ引数で呼ぶ (id だけが違う)。y [T][D] = 共有 Expert + Expert e0 から e1-1 まで
 static inline void moe_net(
@@ -138,7 +116,6 @@ static inline void moe_net(
     const int G = groups_of(T);
     hf *vx = (hf *) vtcm, *vy = vx + G * 32 * D;
     uint8_t *act = (uint8_t *) (vy + G * 32 * D), *mid = act + act_groups(T) * ACT_TILES * HTP_TILE, *ones = mid + 2 * GU_TILES * HTP_TILE;
-    DmaJob * jobs = team->dma[id];
     uint8_t *raw = ones + (32 + id * RAWS * RAW_TILES) * HTP_TILE, *wgt = ones + (32 + team->n * RAWS * RAW_TILES + id * SLOTS * SLOT_TILES) * HTP_TILE;
     Shared * h = &k->shared;
     meet(team, id);
@@ -172,15 +149,18 @@ static inline void moe_net(
     meet(team, id);
     // 仕事 p の区間では、p - 1 の down、p の gate と up (と SiLU)、p + 1 の入力集めを同時に進める。触る場所はどれも違う。
     // 重みの仕事は大きさがそろっているので、番号の順に割り当てる (取り合わない)。次に使う重みが分かり、先に頼める
-    int i = id;
-    Feed f = { id, 0 };
+    int i = id, next = id;   // next: 次に重みを頼む仕事
+    Feed f = feed_of(team, id, raw);
     for (int p = 0; p <= k->pieces; p++) {
         for (const int to = min_i(p * PARTS + PART_IN, k->pieces * PARTS); i < to; i += team->n) {
             const Piece * a = &k->piece[i / PARTS];
-            const int r = raw_of(i, team->n);
-            feed(&f, i, k, team, jobs, raw);
-            if (!a->e.wide && team->served) dma_wait(&jobs[r]);
-            part_run(a, i % PARTS, a->e.wide ? part_weight(a, i % PARTS) : raw + r * RAW_TILES * HTP_TILE, h, wgt, team, id);
+            for (; next < min_i(k->pieces * PARTS, i + RAWS * team->n); next += team->n) {   // 4bit は DMA で VTCM へ、8bit (共有 Expert だけ) は L2 へ
+                const Piece * b = &k->piece[next / PARTS];
+                const uint8_t * w = part_weight(b, next % PARTS);
+                if (b->e.wide) fetch(w, part_bytes(b));
+                else feed_ask(&f, team, w, part_bytes(b));
+            }
+            part_run(a, i % PARTS, a->e.wide ? part_weight(a, i % PARTS) : feed_take(&f, team), h, wgt, team, id);
         }
         if (p + 1 >= k->first && p + 1 < k->pieces) {   // 共有 Expert の入力は、もう並んでいる
             const Piece * b = &k->piece[p + 1];

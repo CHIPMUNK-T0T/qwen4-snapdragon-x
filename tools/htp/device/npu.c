@@ -17,7 +17,6 @@ static void note(Ctx * c, const char * what, int r) {
     const size_t n = strlen(c->text);
     snprintf(c->text + n, sizeof c->text - n, "%s %s\n", r ? "FAIL" : "ok  ", what);
 }
-static const HAP_dcvs_voltage_corner_t corners[] = { HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_TURBO };
 static int power(Ctx * c, int on, HAP_dcvs_voltage_corner_t v) {
     HAP_power_request_t q;
     memset(&q, 0, sizeof q);
@@ -73,39 +72,63 @@ AEEResult q4npu_info(remote_handle64 h, char * text, int n) {
 // 呼び出しのスレッドはスタックが小さいので、自分のスレッドで計算する。HMX は1本目だけが使う
 typedef struct {
     Ctx * c;
-    int kind, id, what, reps, r;   // kind 0: 照合、1: 仕事、2: MoE 1層分
+    int kind, id, what, reps, r;   // kind 0: 照合、1: 仕事、2: 1層分
     const uint8_t * data;
     size_t n;
     char * text;
     size_t cap;
     int64_t done;
-    const MoeFile * moe;
-    const hf * x;
-    hf * y;
-    Team * team;
+    struct Layer * layer;
 } Job;
+enum { COPIES = 6 };
+typedef struct Layer {   // 1層分の計算。moe と delta のどちらか
+    const MoeFile * moe;
+    const DeltaFile * delta;
+    int T;
+    hf *x, *y;
+    hf *state[COPIES], *hist[COPIES];   // DeltaNet の状態。毎回同じ所から始める。写した直後は L2 に載っているので、別の写しを順に使う
+    uint64_t cycles, us;   // 状態を写す時間は含まない
+    Team team;
+} Layer;
 static MoeWork moe_work;
+static DeltaGate delta_gate;
+static void fresh(Layer * l, int i) { memcpy(l->state[i], l->delta->state, 2 * GV * GD * GD), memcpy(l->hist[i], l->delta->hist, 2 * 3 * GC); }
+static void layer(Layer * l, int reps, uint8_t * vtcm, int id) {
+    const DeltaTable tab = delta_table();
+    const MoeFile * f = l->moe;
+    const DeltaFile * d = l->delta;
+    for (int i = 0; i < reps; i++) {
+        const int c = i % COPIES;
+        if (d && id == 0 && i) fresh(l, (i + COPIES - 1) % COPIES);
+        meet(&l->team, id);
+        const uint64_t t = HAP_perf_get_time_us(), q = HAP_perf_get_pcycles();
+        if (f) moe_net(&f->m, l->x, f->T, f->e0, f->e1, l->y, vtcm, &moe_work, &tab.silu, &l->team, id);
+        else delta_net(&d->m, l->x, d->T, l->state[c], l->hist[c], d->h0, d->h1, d->s0, d->s1, l->y, &delta_gate, vtcm, &tab, &l->team, id);
+        if (id == 0) l->us += HAP_perf_get_time_us() - t, l->cycles += HAP_perf_get_pcycles() - q;
+    }
+}
 static void run(void * p) {
     Job * j = p;
     const int hmx = j->id == 0;
     j->r = -1;
     if (j->kind == 2) {   // 最後の1本が HMX の専用
-        if (j->id == j->team->n) {
+        Team * team = &j->layer->team;
+        if (j->id == team->n) {
             j->r = HAP_compute_res_hmx_lock(j->c->res);
             if (!j->r) {
                 Q6_bias_mxmem2_A(j->c->vtcm);
-                __atomic_store_n(&j->team->served, 1, __ATOMIC_RELEASE);
-                hmx_serve(j->team);
+                __atomic_store_n(&team->served, 1, __ATOMIC_RELEASE);
+                hmx_serve(team);
                 HAP_compute_res_hmx_unlock(j->c->res);
-            } else __atomic_store_n(&j->team->served, -1, __ATOMIC_RELEASE);
+            } else __atomic_store_n(&team->served, -1, __ATOMIC_RELEASE);
         } else {
             int s;
-            while (!(s = __atomic_load_n(&j->team->served, __ATOMIC_ACQUIRE))) nap();
-            const SiluTable silu = silu_table();
-            const MoeFile * f = j->moe;
-            for (int i = 0; s > 0 && i < j->reps; i++) moe_net(&f->m, j->x, f->T, f->e0, f->e1, j->y, j->c->vtcm + HTP_TILE, &moe_work, &silu, j->team, j->id);
-            if (s > 0) meet(j->team, j->id);
-            __atomic_store_n(&j->team->quit, 1, __ATOMIC_RELEASE);
+            while (!(s = __atomic_load_n(&team->served, __ATOMIC_ACQUIRE))) nap();
+            if (s > 0) {
+                layer(j->layer, j->reps, j->c->vtcm + HTP_TILE, j->id);
+                meet(team, j->id);
+            }
+            __atomic_store_n(&team->quit, 1, __ATOMIC_RELEASE);
             j->r = s > 0 ? 0 : -1;
         }
         qurt_thread_exit(0);
@@ -114,8 +137,7 @@ static void run(void * p) {
         if (j->kind == 0) j->r = htp_check(j->data, j->n, j->c->vtcm, j->text, j->cap);
         else {
             const size_t part = j->n / 4 / 128 * 128;   // スレッドごとに違う場所を読む。VTCM も 2MB ずつ分ける (Expert は1本だけで使う)
-            const int alone = j->what >= W_DELTA;
-            j->done = work(j->what, j->reps, j->data + (alone ? 0 : j->id * part), alone ? j->n : part, j->c->vtcm + (size_t) j->id * (2 << 20));
+            j->done = work(j->what, j->reps, j->data + j->id * part, part, j->c->vtcm + (size_t) j->id * (2 << 20));
             j->r = j->done <= 0;
         }
         if (hmx) HAP_compute_res_hmx_unlock(j->c->res);
@@ -164,41 +186,48 @@ AEEResult q4npu_time(remote_handle64 h, int what, int threads, int reps, const u
     for (int i = 0; i < threads; i++) *done += j[i].done;
     return r;
 }
-AEEResult q4npu_clock(remote_handle64 h, int level) {
-    if (level < 0 || level >= (int) (sizeof corners / sizeof *corners)) return -1;
-    return power((Ctx *) (uintptr_t) h, 1, corners[level]);
-}
-AEEResult q4npu_moe(
+AEEResult q4npu_layer(
     remote_handle64 h, int fd, int at, int size, int threads, int reps, unsigned char * y, int yn, char * text, int n, uint64 * cycles, uint64 * us) {
     static MoeFile f;
+    static DeltaFile d;
+    static Layer l;
     Ctx * c = (Ctx *) (uintptr_t) h;
     void * base = 0;
     uint64 pa;
     text[0] = 0;
     *cycles = *us = 0;
-    if (!c->vtcm || threads < 1 || threads > 4) return -1;
+    if (!c->vtcm || threads < 1 || threads > 4 || reps < 1) return -1;
     int r = HAP_mmap_get(fd, &base, &pa);
     if (r) return snprintf(text, n, "FAIL not shared: 0x%x\n", r), r;
     const uint8_t * p = (const uint8_t *) base + at;
-    Check k = { p + 4, p + size, text, n, 0, 0 };   // 先頭の 4バイトは種類
-    moe_file(&k, &f);
-    hf * x = memalign(128, 2 * D * T_MAX);
-    r = -1;
-    if (!k.bad && x && yn == 2 * (D + N_USED) * f.T && moe_tiles(f.T, threads) + 1 <= (int) (VTCM / HTP_TILE)) {
-        static Team team;
-        memset(&team, 0, sizeof team);
-        team.n = threads;
-        Job j[TEAM_MAX + 1];
-        to_hf(f.x, x, D * f.T);
-        hmx_unit_scale(c->vtcm);
-        for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .moe = &f, .x = x, .y = (hf *) y, .team = &team };
-        const uint64_t t = HAP_perf_get_time_us(), q = HAP_perf_get_pcycles();
-        r = start(j, threads + 1);
-        *cycles = HAP_perf_get_pcycles() - q, *us = HAP_perf_get_time_us() - t;
-        memcpy(y + 2 * D * f.T, moe_work.r.id, 2 * N_USED * f.T);
-        if (!r) route_result(&k, &f, &moe_work.r), r = k.bad;
+    const int delta = *(const int32_t *) p == 1;
+    Check k = { p + 4, p + size, text, n, 0, 0 };
+    memset(&l, 0, sizeof l);
+    if (delta) delta_file(&k, &d), l.delta = &d, l.T = d.T;
+    else moe_file(&k, &f), l.moe = &f, l.T = f.T;
+    int ok = !k.bad && yn == 2 * (delta ? D * l.T + GV * GD * GD : (D + N_USED) * l.T)
+        && (delta ? delta_tiles(l.T, threads) : moe_tiles(l.T, threads)) + 1 <= (int) (VTCM / HTP_TILE) && (l.x = memalign(128, 2 * D * l.T));
+    for (int i = 0; ok && delta && i < COPIES; i++) {
+        l.state[i] = memalign(128, 2 * GV * GD * GD), l.hist[i] = memalign(128, 2 * 3 * GC);
+        if ((ok = l.state[i] && l.hist[i])) fresh(&l, i);
     }
-    free(x);
+    r = -1;
+    if (ok) {
+        Job j[TEAM_MAX + 1];
+        l.team.n = threads, l.y = (hf *) y;
+        to_hf(delta ? d.x : f.x, l.x, D * l.T);
+        hmx_unit_scale(c->vtcm);
+        for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .layer = &l };
+        r = start(j, threads + 1);
+        *cycles = l.cycles, *us = l.us;
+        hf * more = l.y + D * l.T;   // 出力の後ろに、選んだ Expert か、進めた後の状態を付ける
+        const hf * state = l.state[(reps - 1) % COPIES];
+        if (delta) memcpy(more, state, 2 * GV * GD * GD);
+        else memcpy(more, moe_work.r.id, 2 * N_USED * l.T);
+        if (!r) delta ? delta_result(&k, &d, &delta_gate, l.y, state) : route_result(&k, &f, &moe_work.r), r = k.bad;
+    }
+    for (int i = 0; i < COPIES; i++) free(l.state[i]), free(l.hist[i]);
+    free(l.x);
     HAP_mmap_put(fd);
     return r;
 }

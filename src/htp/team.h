@@ -59,20 +59,59 @@ static inline void slot_finish(Team * t, Slot * s) {   // 済むのを待ち、�
         if (then) then(s, t);
     }
 }
-// 次の枠。重みは wgt + 枠の番号 * SLOT_TILES タイルに開く
-static inline Slot * slot_next(Team * t, int id, uint8_t ** wgt) {
+// 次の枠。前に頼んだものが済むのを待って空ける
+static inline Slot * slot_take(Team * t, int id) {
     const int i = t->turn_of[id];
     t->turn_of[id] = (i + 1) % SLOTS;
     slot_finish(t, &t->slot[id][i]);
-    *wgt += i * SLOT_TILES * HTP_TILE;
     return &t->slot[id][i];
 }
-static inline void meet(Team * t, int id) {   // 自分が頼んだものを片付け、全員がそろうまで待ち、仕事の番号を 0 に戻す
+// 重みを開くための枠。重みは wgt + 枠の番号 * SLOT_TILES タイルに開く
+static inline Slot * slot_next(Team * t, int id, uint8_t ** wgt) {
+    Slot * s = slot_take(t, id);
+    *wgt += (s - t->slot[id]) * SLOT_TILES * HTP_TILE;
+    return s;
+}
+static inline Slot * mul_ask(Team * t, int id, Mul m) {   // 頼むだけで、待たない。待つのは slot_finish
+    Slot * s = slot_take(t, id);
+    s->mul = m;
+    slot_post(t, s);
+    return s;
+}
+static inline void slots_done(Team * t, int id) {   // 自分が頼んだものを、頼んだ順に片付ける
     for (int i = 0; i < SLOTS; i++) slot_finish(t, &t->slot[id][(t->turn_of[id] + i) % SLOTS]);
+}
+static inline void meet(Team * t, int id) {   // 自分が頼んだものを片付け、全員がそろうまで待ち、仕事の番号を 0 に戻す
+    slots_done(t, id);
     const int turn = __atomic_load_n(&t->turn, __ATOMIC_RELAXED);
     if (__atomic_add_fetch(&t->in, 1, __ATOMIC_ACQ_REL) == t->n) {
         t->in = t->next = 0;
         __atomic_store_n(&t->turn, turn + 1, __ATOMIC_RELEASE);
     } else
         while (__atomic_load_n(&t->turn, __ATOMIC_ACQUIRE) == turn) nap();
+}
+
+// ---- 4bit の重みを DMA で VTCM へ運ぶ ----
+// 1回に 64タイル (40KB) まで。頼んだ順に受け取る。頼めるのは RAWS 個先までで、前に受け取った分を開き終えてから次を頼む (置き場所を順に使い回すため)
+enum { RAW_TILES = 64 * Q4T_BYTES / HTP_TILE };
+typedef struct {
+    DmaJob *jobs, *tail;
+    uint8_t * raw;   // RAWS * RAW_TILES タイル
+    int asked, taken;
+} Feed;
+static inline Feed feed_of(Team * t, int id, uint8_t * raw) { return (Feed) { t->dma[id], 0, raw, 0, 0 }; }
+static inline void feed_ask(Feed * f, const Team * t, const uint8_t * w, int bytes) {
+    const int r = f->asked++ % RAWS;
+    uint8_t * to = f->raw + r * RAW_TILES * HTP_TILE;
+    if (!t->served) {   // シミュレーター
+        memcpy(to, w, bytes);
+        return;
+    }
+    dma_push(f->tail, &f->jobs[r], w, to, bytes);
+    f->tail = &f->jobs[r];
+}
+static inline const uint8_t * feed_take(Feed * f, const Team * t) {
+    const int r = f->taken++ % RAWS;
+    if (t->served) dma_wait(&f->jobs[r]);
+    return f->raw + r * RAW_TILES * HTP_TILE;
 }

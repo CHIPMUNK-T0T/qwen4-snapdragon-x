@@ -156,35 +156,70 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     free(x), free(y), free(out);
     return k.bad;
 }
+typedef struct {   // htp_vectors_delta の作ったファイル (種類 1) の中身
+    int T, h0, h1, s0, s1;
+    const float *x, *beta, *dm, *want, *cpu, *want_s, *cpu_s;
+    const hf *state, *hist;
+    Delta m;
+} DeltaFile;
+static void delta_file(Check * k, DeltaFile * f) {
+    const int32_t * h = take(k, 20);
+    f->T = h[0], f->h0 = h[1], f->h1 = h[2], f->s0 = h[3], f->s1 = h[4];
+    if (f->T < 1 || f->T > DELTA_T) {
+        result(k, 0, "unexpected number of tokens");
+        return;
+    }
+    const int T = f->T, W = (f->s1 - f->s0) * 32, H = 2 * (f->h1 - f->h0);
+    f->x = take(k, 4 * D * T);
+    f->m.qkvz = take(k, (GC + GVAL) / 32 * STRIP), f->m.out = take(k, KD * KO * Q4T_BYTES), f->m.ba = take(k, 2 * 2 * GV * D), f->m.conv = take(k, 2 * 4 * GC);
+    f->m.gnorm = take(k, 4 * GD), f->m.dt = take(k, 4 * GV), f->m.a = take(k, 4 * GV);
+    f->state = take(k, 2 * GV * GD * GD), f->hist = take(k, 2 * 3 * GC);
+    f->beta = take(k, 4 * T * GV), f->dm = take(k, 4 * T * GV);
+    f->want = take(k, 4 * T * W), f->cpu = take(k, 4 * T * W), f->want_s = take(k, 4 * H * GD * GD), f->cpu_s = take(k, 4 * H * GD * GD);
+}
+static void delta_result(Check * k, const DeltaFile * f, const DeltaGate * gate, const hf * y, const hf * state) {
+    const int T = f->T, W = (f->s1 - f->s0) * 32, H = 2 * (f->h1 - f->h0);
+    char line[200];
+    float bw = 0;
+    double dd = 0, da = 0;
+    for (int t = 0; t < T; t++)
+        for (int v = 0; v < GV; v++) {
+            const double want = f->dm[t * GV + v], d = gate->dm[t / 32][v][t % 32] - want;
+            bw = fmaxf(bw, fabsf(gate->beta[t / 32][v][t % 32] - f->beta[t * GV + v]));
+            dd += d * d, da += want * want;
+        }
+    snprintf(line, sizeof line, "gates: beta at most %.5f off, decay relative error %.5f", bw, sqrt(dd / da));
+    result(k, bw < 0.003f && sqrt(dd / da) < 0.005, line);
+    float * out = memalign(128, 4 * (T * W > H * GD * GD ? T * W : H * GD * GD));
+    if (!out) {
+        result(k, 0, "no memory");
+        return;
+    }
+    double worst;
+    for (int t = 0; t < T; t++) to_sf(y + t * D + f->s0 * 32, out + t * W, W);
+    double n = relative(out, f->want, T, W, &worst), c = relative(f->cpu, f->want, T, W, 0);
+    snprintf(line, sizeof line, "delta: %d tokens, %d of %d heads: relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, H, GV, n, worst, c);
+    result(k, n <= c, line);
+    for (int i = 0; i < H; i++) to_sf(state + (size_t) (f->h0 + i / 2 + (i & 1) * GK) * GD * GD, out + (size_t) i * GD * GD, GD * GD);
+    n = relative(out, f->want_s, H, GD * GD, &worst), c = relative(f->cpu_s, f->want_s, H, GD * GD, 0);
+    snprintf(line, sizeof line, "delta: the state afterwards: relative error %.5f, worst head %.5f (the CPU kernels %.5f)", n, worst, c);
+    result(k, n <= c, line);
+    free(out);
+}
 static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
     static DeltaGate gate;
+    static DeltaFile f;
+    static Team team;
     Check k = { file, file + size, log, cap, 0, 0 };
-    const int32_t * h = take(&k, 20);
-    const int T = h[0], h0 = h[1], h1 = h[2], s0 = h[3], s1 = h[4], G = groups_of(T), W = (s1 - s0) * 32, H = 2 * (h1 - h0);
-    if (T < 1 || T > DELTA_T) return result(&k, 0, "unexpected number of tokens"), 1;
-    const float * xf = take(&k, 4 * D * T);
-    Delta m;
-    m.qkvz = take(&k, (GC + GVAL) / 32 * KD * Q4T_BYTES);
-    m.out = take(&k, KD * KO * Q4T_BYTES);
-    m.ba = take(&k, 2 * 2 * GV * D);
-    m.conv = take(&k, 2 * 4 * GC);
-    m.gnorm = take(&k, 4 * GD), m.dt = take(&k, 4 * GV), m.a = take(&k, 4 * GV);
-    const hf *s = take(&k, 2 * GV * GD * GD), *hist = take(&k, 2 * 3 * GC);
-    const float *beta = take(&k, 4 * T * GV), *dm = take(&k, 4 * T * GV);
-    const float *want = take(&k, 4 * T * W), *cpu = take(&k, 4 * T * W), *want_s = take(&k, 4 * H * GD * GD), *cpu_s = take(&k, 4 * H * GD * GD);
+    delta_file(&k, &f);
     if (k.bad) return 1;
-    uint8_t *unit = vtcm, *act = unit + HTP_TILE, *work = act + (size_t) G * KD * HTP_TILE;
-    hf *x = memalign(128, 2 * D * T), *y = memalign(128, 2 * D * T), *state = memalign(128, 2 * GV * GD * GD), *past = memalign(128, 2 * 3 * GC);
-    float * out = memalign(128, 4 * (T * W > H * GD * GD ? T * W : H * GD * GD));
-    if (!x || !y || !state || !past || !out) return result(&k, 0, "no memory"), 1;
-    memcpy(state, s, 2 * GV * GD * GD), memcpy(past, hist, 2 * 3 * GC);
-    hmx_unit_scale(unit);
-    Q6_bias_mxmem2_A(unit);
-    to_hf(xf, x, D * T);
-    for (int g = 0; g < G; g++) gather_tiles(x + g * 32 * D, D, 0, min_i(32, T - g * 32), act + g * KD * HTP_TILE, KD);
+    hf *x = memalign(128, 2 * D * f.T), *y = memalign(128, 2 * D * f.T), *state = memalign(128, 2 * GV * GD * GD), *past = memalign(128, 2 * 3 * GC);
+    if (!x || !y || !state || !past) return result(&k, 0, "no memory"), 1;
+    memcpy(state, f.state, 2 * GV * GD * GD), memcpy(past, f.hist, 2 * 3 * GC);
+    hmx_unit_scale(vtcm);
+    Q6_bias_mxmem2_A(vtcm);
+    to_hf(f.x, x, D * f.T);
     const DeltaTable tab = delta_table();
-    char line[200];
-
     float be = 0;   // sigmoid: -20〜20
     for (int i = 0; i < 100; i++) {
         hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
@@ -192,30 +227,14 @@ static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char *
         *(HVX_Vector *) b = sigmoid_hf(*(HVX_Vector *) a, &tab.sig);
         for (int j = 0; j < 64; j++) be = fmaxf(be, fabsf((float) b[j] - 1 / (1 + expf(-(float) a[j]))));
     }
+    char line[200];
     snprintf(line, sizeof line, "sigmoid: at most %.6f off", be);
     result(&k, be < 0.001f, line);
-
-    delta_net(&m, act, T, state, past, h0, h1, s0, s1, y, &gate, work, &tab);
-    float bw = 0;
-    double dd = 0, da = 0;
-    for (int t = 0; t < T; t++)
-        for (int v = 0; v < GV; v++) {
-            bw = fmaxf(bw, fabsf(gate.beta[t / 32][v][t % 32] - beta[t * GV + v]));
-            dd += ((double) gate.dm[t / 32][v][t % 32] - dm[t * GV + v]) * ((double) gate.dm[t / 32][v][t % 32] - dm[t * GV + v]),
-                da += (double) dm[t * GV + v] * dm[t * GV + v];
-        }
-    snprintf(line, sizeof line, "gates: beta at most %.5f off, decay relative error %.5f", bw, sqrt(dd / da));
-    result(&k, bw < 0.003f && sqrt(dd / da) < 0.005, line);
-    double worst;
-    for (int t = 0; t < T; t++) to_sf(y + t * D + s0 * 32, out + t * W, W);
-    double n = relative(out, want, T, W, &worst), c = relative(cpu, want, T, W, 0);
-    snprintf(line, sizeof line, "delta: %d tokens, %d of %d heads: relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, H, GV, n, worst, c);
-    result(&k, n <= c, line);
-    for (int i = 0; i < H; i++) to_sf(state + (size_t) (h0 + i / 2 + (i & 1) * GK) * GD * GD, out + (size_t) i * GD * GD, GD * GD);
-    n = relative(out, want_s, H, GD * GD, &worst), c = relative(cpu_s, want_s, H, GD * GD, 0);
-    snprintf(line, sizeof line, "delta: the state afterwards: relative error %.5f, worst head %.5f (the CPU kernels %.5f)", n, worst, c);
-    result(&k, n <= c, line);
-    free(x), free(y), free(state), free(past), free(out);
+    memset(&team, 0, sizeof team);
+    team.n = 1;
+    delta_net(&f.m, x, f.T, state, past, f.h0, f.h1, f.s0, f.s1, y, &gate, vtcm + HTP_TILE, &tab, &team, 0);
+    delta_result(&k, &f, &gate, y, state);
+    free(x), free(y), free(state), free(past);
     return k.bad;
 }
 // file: htp_vectors や htp_vectors_delta が作ったファイルの中身。先頭の整数が種類。vtcm: 8MB。HMX を使えるようにしてから呼ぶ。合わなければ 1 を返す

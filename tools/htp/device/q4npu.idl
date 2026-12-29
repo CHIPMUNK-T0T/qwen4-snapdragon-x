@@ -8,8 +8,7 @@ interface q4npu : remote_handle64 {
     long check(in sequence<octet> file, rout string text);
     // work.h on several threads at once. us: how long it took
     long time(in long what, in long threads, in long reps, in sequence<octet> data, rout int64 done, rout uint64 cycles, rout uint64 us);
-    // 0: lowest .. see corners[] in npu.c
-    long clock(in long level);
-    // one MoE layer on a file of htp_vectors that is already shared (fastrpc_mmap). at: where the file starts. y: fp16 [T][2048], then the chosen experts int16 [T][8]
-    long moe(in long fd, in long at, in long size, in long threads, in long reps, rout sequence<octet> y, rout string text, rout uint64 cycles, rout uint64 us);
+    // one layer on a file of htp_vectors (MoE) or htp_vectors_delta that is already shared (fastrpc_mmap). at: where the file starts
+    // y: fp16 [T][2048], then the chosen experts int16 [T][8] or the DeltaNet state afterwards fp16 [32][128][128]
+    long layer(in long fd, in long at, in long size, in long threads, in long reps, rout sequence<octet> y, rout string text, rout uint64 cycles, rout uint64 us);
 };

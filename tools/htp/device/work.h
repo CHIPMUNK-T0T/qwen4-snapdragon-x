@@ -70,25 +70,14 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
         }
         case W_DELTA_CORE: {
             static float one[GD];
+            static Team team;   // HMX のスレッドは使わず、その場で計算する
+            team.n = 1;
             DeltaWork * tmp = (DeltaWork *) (vtcm + GS * HTP_TILE);
             DeltaKeys * keys = (DeltaKeys *) (tmp + 1);
             hf *v = (hf *) (keys + 1), *y = v + 64 * GD;
-            delta_block(vtcm, keys, v, v + 32 * GD, one, one, one, 32, y, tmp, &silu);
+            delta_block(vtcm, keys, v, v + 32 * GD, one, one, one, 32, y, tmp, &silu, &team, 0);
+            slots_done(&team, 0);
             done += 32;
-            break;
-        }
-        case W_DELTA: {   // 1層分を1スレッドで。重みは data を先頭から使う
-            static DeltaGate gate;
-            static float zero[GD];
-            const size_t in = (GC + GVAL) / 32 * KD * Q4T_BYTES, out = KD * KO * Q4T_BYTES, ba = 4 * GV * D, conv = 8 * GC;
-            if (n < in + out + ba + conv) return -1;
-            hf *state = memalign(128, 2 * GV * GD * GD), *hist = memalign(128, 6 * GC), *y = memalign(128, 2 * DELTA_T * D);
-            if (!state || !hist || !y) return -1;
-            const Delta m = { data, data + in, (const uint16_t *) (data + in + out), (const hf *) (data + in + out + ba), zero, zero, zero };
-            const DeltaTable tab = delta_table();
-            delta_net(&m, a, DELTA_T, state, hist, 0, GK, 0, KD, y, &gate, a + DELTA_T / 32 * KD * HTP_TILE, &tab);
-            free(state), free(hist), free(y);
-            done += DELTA_T;
             break;
         }
         }
