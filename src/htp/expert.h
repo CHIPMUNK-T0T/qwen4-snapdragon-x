@@ -15,27 +15,30 @@ static const uint16_t silu_coef[3][32] = {
 typedef struct {
     HVX_Vector c[3];
 } SiluTable;
-static inline SiluTable silu_table(void) {   // 表引きの命令は、番号の位置の 32bit の下半分を読む。引き算を減らすため、符号を反対にして持つ
+static inline SiluTable curve_table(const uint16_t c[3][32], uint16_t flip) {   // 表引きの命令は、番号の位置の 32bit の下半分を読む
     SiluTable s;
     for (int j = 0; j < 3; j++) {
         uint32_t w[32] __attribute__((aligned(128)));
-        for (int i = 0; i < 32; i++) w[i] = silu_coef[j][i] ^ 0x8000;
+        for (int i = 0; i < 32; i++) w[i] = c[j][i] ^ flip;
         s.c[j] = *(HVX_Vector *) w;
     }
     return s;
 }
+static inline SiluTable silu_table(void) { return curve_table(silu_coef, 0x8000); }   // 引き算を減らすため、符号を反対にして持つ
 static inline HVX_Vector lut32_hf(HVX_Vector i, HVX_Vector table) {   // i は 16bit ごとに 0〜31
     return Q6_V_lo_W(Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(i, table, 0), i, table, 1));
 }
-// silu(x) = max(x, 0) - h(|x|)。qf16 で返す
-static inline HVX_Vector silu_qf16(HVX_Vector x, const SiluTable * s) {
-    const HVX_Vector a = Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff));
+// 区切りごとの2次式で、a (0 以上) の値を求める。qf16 で返す
+static inline HVX_Vector curve_qf16(HVX_Vector a, const SiluTable * s) {
     const HVX_Vector a2 = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, a)), Q6_Vh_vsplat_R(0x4fd8));   // 31.375 まで
     const HVX_Vector i = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a2, Q6_Vh_vsplat_R(0x3800))));   // 0.5 を足して切り捨てる
     const HVX_Vector t = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a2, Q6_Vhf_equals_Vh(i)));
     const HVX_Vector h1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(t, lut32_hf(i, s->c[2])), lut32_hf(i, s->c[1]));
-    const HVX_Vector h = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(h1, t), lut32_hf(i, s->c[0]));
-    return Q6_Vqf16_vadd_Vqf16Vhf(h, Q6_Vhf_vmax_VhfVhf(x, Q6_V_vzero()));
+    return Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(h1, t), lut32_hf(i, s->c[0]));
+}
+// silu(x) = max(x, 0) - h(|x|)。qf16 で返す
+static inline HVX_Vector silu_qf16(HVX_Vector x, const SiluTable * s) {
+    return Q6_Vqf16_vadd_Vqf16Vhf(curve_qf16(Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff)), s), Q6_Vhf_vmax_VhfVhf(x, Q6_V_vzero()));
 }
 static inline void glu_tiles(uint8_t * g, const uint8_t * u, int n, const SiluTable * s) {   // g = silu(g) * u
     for (int i = 0; i < n * HTP_TILE; i += 128)

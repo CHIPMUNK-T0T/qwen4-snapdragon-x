@@ -58,30 +58,28 @@ static inline void q8t_to_tiles(const uint8_t * src, uint8_t * dst, int n) {
         }
     }
 }
+// 32bit を単位に 32 x 32 の行と列を入れ替える。fp16 の 32行 x 64列は、これで列 (= 入力の番号) を行に持つタイル2つになる。逆も同じ
+static inline void transpose(HVX_Vector * a) {
+    for (int k = 0; k < 5; k++) {
+        HVX_Vector b[32];
+        for (int i = 0; i < 16; i++) {
+            const HVX_VectorPair p = Q6_W_vshuff_VVR(a[i + 16], a[i], -4);
+            b[2 * i] = Q6_V_lo_W(p), b[2 * i + 1] = Q6_V_hi_W(p);
+        }
+        for (int i = 0; i < 32; i++) a[i] = b[i];
+    }
+}
 // BF16 の32行 (行の間隔 ld 個) の n タイル。n は偶数。行と列を入れ替える
 static inline void bf16_to_tiles(const uint16_t * w, int ld, uint8_t * dst, int n) {
     const HVX_Vector top = Q6_V_vsplat_R(0xffff0000);
     for (int t = 0; t < n; t += 2, w += 64) {
-        HVX_Vector a[2][16];
-        for (int i = 0; i < 16; i++) {
-            HVX_Vector r[2];
-            for (int k = 0; k < 2; k++) {
-                const HVX_Vector v = LOAD(w + (size_t) (2 * i + k) * ld);
-                r[k] = narrow(Q6_Vw_vasl_VwR(v, 16), Q6_V_vand_VV(v, top));
-            }
-            const HVX_VectorPair p = Q6_W_vshuff_VVR(r[1], r[0], -64);
-            a[0][i] = Q6_V_lo_W(p), a[1][i] = Q6_V_hi_W(p);
+        HVX_Vector a[32];
+        for (int i = 0; i < 32; i++) {
+            const HVX_Vector v = LOAD(w + (size_t) i * ld);
+            a[i] = narrow(Q6_Vw_vasl_VwR(v, 16), Q6_V_vand_VV(v, top));
         }
-        // 2列ずつの組 (32bit) を単位に、行の番号の上の桁から順に入れ替える
-        for (int k = 0; k < 2; k++) {
-            for (int s = 8, left = 5; left; left--, s = s > 1 ? s / 2 : 8)
-                for (int i = 0; i < 16; i++)
-                    if (!(i & s)) {
-                        const HVX_VectorPair p = Q6_W_vshuff_VVR(a[k][i | s], a[k][i], -4);
-                        a[k][i] = Q6_V_lo_W(p), a[k][i | s] = Q6_V_hi_W(p);
-                    }
-            for (int i = 0; i < 16; i++) ((HVX_Vector *) (dst + (t + k) * HTP_TILE))[(i & 7) << 1 | i >> 3] = a[k][i];
-        }
+        transpose(a);
+        for (int i = 0; i < 32; i++) ((HVX_Vector *) (dst + t * HTP_TILE))[i] = a[i];
     }
 }
 

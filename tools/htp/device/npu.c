@@ -87,7 +87,7 @@ static void run(void * p) {
         if (j->kind == 0) j->r = htp_check(j->data, j->n, j->c->vtcm, j->text, j->cap);
         else {
             const size_t part = j->n / 4 / 128 * 128;   // スレッドごとに違う場所を読む。VTCM も 2MB ずつ分ける (Expert は1本だけで使う)
-            const int alone = j->what >= W_EXPERT16;
+            const int alone = j->what >= W_DELTA;
             j->done = work(j->what, j->reps, j->data + (alone ? 0 : j->id * part), alone ? j->n : part, j->c->vtcm + (size_t) j->id * (2 << 20));
             j->r = j->done <= 0;
         }
@@ -127,7 +127,7 @@ AEEResult q4npu_check(remote_handle64 h, const unsigned char * file, int size, c
 AEEResult q4npu_time(remote_handle64 h, int what, int threads, int reps, const unsigned char * data, int size, int64 * done, uint64 * cycles, uint64 * us) {
     Ctx * c = (Ctx *) (uintptr_t) h;
     if (!c->vtcm || threads < 1 || threads > 4 || what < 0 || what >= W_COUNT) return -1;
-    const int hmx = what == W_HMX_FP16 || what == W_HMX_INT8 || what >= W_EXPERT16;
+    const int hmx = what == W_HMX_FP16 || what == W_HMX_INT8 || what >= W_DELTA_CORE;
     if (hmx && threads > 1) return -1;
     Job j[4];
     for (int i = 0; i < threads; i++) j[i] = (Job){ .c = c, .kind = 1, .id = i, .what = what, .reps = reps, .data = data, .n = size };

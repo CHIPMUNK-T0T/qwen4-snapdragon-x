@@ -35,6 +35,8 @@ static const Kind kinds[] = {
     { W_GATHER, 1, "gather inputs, 1 thread", "M tiles/s", 1e-6, 0 },
     { W_GLU, 1, "SiLU and multiply, 1 thread", "M tiles/s", 1e-6, 0 },
     { W_SCATTER, 1, "add outputs, 1 thread", "M tiles/s", 1e-6, 0 },
+    { W_DELTA_CORE, 1, "DeltaNet state update, 1 thread", "k token heads/s", 1e-3, 0 },
+    { W_DELTA, 1, "DeltaNet, one layer, 1 thread", "k tokens/s", 1e-3, 1 },
     { W_EXPERT16, 1, "expert, 16 tokens, 1 thread", "GMAC/s", 1024e-9, 0 },
     { W_EXPERT32, 1, "expert, 32 tokens, 1 thread", "GMAC/s", 1024e-9, 0 },
     { W_EXPERT64, 1, "expert, 64 tokens, 1 thread", "GMAC/s", 1024e-9, 1 },
