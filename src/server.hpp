@@ -7,7 +7,7 @@
 namespace qwen4 {
 struct ServeOptions {
     int port = 8080, ctx = 262144, kv = 8, slots = 4, draft = 2;
-    int npu_min = 1024;   // これより短い入力は CPU のほうが速い (tools/bench/turn_bench.cpp)
+    int npu_min = 128;   // これより短い入力は CPU のほうが速い (--deep で測る)
     int max_new = 0;   // -n の値。要求に max_tokens が無いときの上限になる。0 なら指定なし (文脈の残り全部)
     int image_max = 1024;   // 画像1枚の最大トークン数。計算はほぼトークン数の2乗で増える
     int keep_free = 2048;   // PC に必ず空けておくメモリ (MB)

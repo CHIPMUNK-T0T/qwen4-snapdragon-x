@@ -28,10 +28,9 @@ static void grow(State & st) {   // 4,096 トークンごとに増やす
     st.ik[3].reserve(n);
     st.ik[3].resize(n);
 }
-State::State(int n, int) : n_ctx(n) {
+State::State(int n, int) : n_ctx(n), kv(n, 1, 1) {
     if (budget) ik[7].resize(FIXED);
 }
-void State::room(int) {}
 Mark::Mark(const State & c) : pos(c.pos), mtp_pos(0), mtp_from(0), h_ok(false) {
     if (budget) h.resize(FIXED);
 }

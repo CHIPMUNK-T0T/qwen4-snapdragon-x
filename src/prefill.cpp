@@ -81,7 +81,7 @@ void Model::bple(const Span * sp, int ns, int T) {
     float *emb = b_.a.data(), *key = b_.b.data(), *val = b_.c.data(), *now = b_.d.data();
     bprep(bi_, emb, N, N, T, { ple_key_.type, ple_val_.type }, [&](int t) {
         const Span & q = sp[own_[t]];
-        ngram(*q.st, q.p0 + t - q.at, emb + (size_t) t * N);
+        ngram(q.st->tokens.data(), q.p0 + t - q.at, emb + (size_t) t * N);
     });
     bmul({ { ple_key_, &bi_, key, HCD }, { ple_val_, &bi_, val, D } });
     pool_.chunks(T, 1, [&](int a, int b) {
@@ -237,8 +237,7 @@ void Model::battn(const Span * sp, int ns, int il, int T, const float * x, float
             const int pos = q.p0 + t - q.at;
             const Pos at3 = st.place(pos);
             put_kv(st, il, pos, at3, K + (size_t) t * KVD, V + (size_t) t * KVD);
-            if ((pos + 1) % POOL == 0)
-                block_key([&](int u) { return raw(q, pos - u); }, l.ikn, st.place(pos - POOL + 1), &st.ip[il][(size_t) (pos / POOL) * IDX_DIM]);
+            if ((pos + 1) % POOL == 0) block_key([&](int u) { return raw(q, pos - u); }, l.ikn, st.place(pos - POOL + 1), st.ip[il].at(pos / POOL));
             if (blocks(t))
                 for (int h = 0; h < IDX_HEADS; h++) {
                     float * iq = iqs + (size_t) t * IQ + h * IDX_DIM;
@@ -263,9 +262,9 @@ void Model::battn(const Span * sp, int ns, int il, int T, const float * x, float
         for (int i = a; i < b; i++) {
             const Task & k = tasks_[i];
             const Span & q = sp[k.job];
-            const float * key = &q.st->ip[il][(size_t) (first(q) + k.g0) * IDX_DIM];
             for (int t = q.at; t < q.at + q.T; t++)
-                if (const int n = std::min(k.g1, (int) score_[t].size()) - k.g0; n > 0) score_blocks(iqs + (size_t) t * IQ, key, n, &score_[t][k.g0]);
+                if (const int n = std::min(k.g1, (int) score_[t].size()) - k.g0; n > 0)
+                    score_blocks(iqs + (size_t) t * IQ, q.st->ip[il], first(q) + k.g0, n, &score_[t][k.g0]);
         }
     });
     pool_.chunks(T, 1, [&](int a, int b) {

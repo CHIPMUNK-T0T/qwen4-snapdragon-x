@@ -8,49 +8,65 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 constexpr int KV_DIM = 256, KV_BLOCK = 32, KV_NB = KV_DIM / KV_BLOCK;
 constexpr size_t kv_row_bytes(int bits) { return bits == 16 ? 512 : bits == 8 ? 256 + 16 : 128 + 32; }
 
-// 番地だけを全長分取っておき、使う所まで実体を付ける配列。最初は 0。付けた分しか、コミットも実メモリも減らない
-template <class T> class Lazy {
-    struct Free {
-        void operator()(T * p) const { VirtualFree(p, 0, MEM_RELEASE); }
-    };
-    std::unique_ptr<T[], Free> p_;
+// 会話の KV は、KV_SEG トークンごとの小分けで伸ばす。置き場所は差し替えられる (NPU を使うときは、NPU と共有するメモリ。src/npu.cpp)
+constexpr int KV_SEG = 5120;   // src/htp/layout.h の LAY_SEG
+struct KvMemory {
+    virtual ~KvMemory() = default;
+    virtual uint8_t * get(size_t n) {
+        auto * p = (uint8_t *) VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+    virtual void put(uint8_t * p) { VirtualFree(p, 0, MEM_RELEASE); }
+};
+inline KvMemory plain_memory;
+inline KvMemory * kv_memory = &plain_memory;
+class KvSegments {   // 層の数 × 小分けの数の表。NPU の番地には1層分ずつ張るので、層ごとに別に取る
+    std::unique_ptr<uint8_t *[]> p_;
+    KvMemory * from_ = kv_memory;
+    size_t size_ = 0;
+    int layers_ = 1, wide_ = 0, n_ = 0;   // wide_: 小分けの数の上限、n_: 取った数。小分けごとに、全部の層の分を取る
+    uint8_t *& slot(int i) { return p_[(size_t) (i % layers_) * wide_ + i / layers_]; }
 
 public:
-    Lazy() = default;
-    explicit Lazy(size_t n) : p_((T *) VirtualAlloc(nullptr, n * sizeof(T), MEM_RESERVE, PAGE_READWRITE)) {
-        if (!p_) throw std::bad_alloc();
+    KvSegments(int n_ctx, size_t size, int layers) : size_(size), layers_(layers), wide_((n_ctx + KV_SEG - 1) / KV_SEG) {   // size: 1層・小分け1つ分
+        p_.reset(new uint8_t *[(size_t) wide_ * layers]());
     }
-    // [a, b) を使えるようにする。中身は変わらない
-    void commit(size_t a, size_t b) {
-        if (a < b && !VirtualAlloc(p_.get() + a, (b - a) * sizeof(T), MEM_COMMIT, PAGE_READWRITE)) throw std::bad_alloc();
+    KvSegments(KvSegments && o) noexcept
+        : p_(std::move(o.p_)), from_(o.from_), size_(o.size_), layers_(o.layers_), wide_(o.wide_), n_(std::exchange(o.n_, 0)) {}
+    ~KvSegments() {
+        while (n_) from_->put(slot(--n_));
     }
-    T & operator[](size_t i) { return p_[i]; }
-    const T & operator[](size_t i) const { return p_[i]; }
-    const T * data() const { return p_.get(); }
+    int room(int tokens) {   // 書ける長さを返す。中身は変わらず、増えた分は 0
+        for (; n_ / layers_ * KV_SEG < tokens; n_++) slot(n_) = from_->get(size_);
+        return n_ / layers_ * KV_SEG;
+    }
+    uint8_t * const * layer(int i) const { return &p_[(size_t) i * wide_]; }   // KvSegments を移しても、この番地は変わらない
 };
-
+// [0, n) を、小分けの境目で分ける
+template <class F> void each_part(int n, F && f) {
+    for (int a = 0; a < n; a += KV_SEG) f(a, std::min(KV_SEG, n - a));
+}
+// 小分けの中の from バイト目からが、1層分の K か V: [ヘッド][KV_SEG][row]。ヘッドごとに連続させ、1ヘッドの計算で余分な行を読まない
 struct KvCache {
-    int bits = 0, heads = 0, n_ctx = 0;
-    size_t row = 0;
-    Lazy<uint8_t> data;   // [ヘッド][位置][row]。ヘッドごとに連続させ、1ヘッドの計算で余分な行を読まない
-    void init(int bits_, int heads_, int n) {
+    int bits = 0;
+    size_t row = 0, from = 0;
+    uint8_t * const * seg = nullptr;
+    void init(int bits_, uint8_t * const * s, size_t from_) {
         if (bits_ != 16 && bits_ != 8 && bits_ != 4) throw std::runtime_error("KV bits must be 16, 8 or 4");
         bits = bits_;
-        heads = heads_;
-        n_ctx = n;
         row = kv_row_bytes(bits);
-        data = Lazy<uint8_t>(row * heads * n);
+        from = from_;
+        seg = s;
     }
-    void room(int a, int b) {   // [a, b) の行を使えるようにする
-        for (int h = 0; h < heads; h++) data.commit(row * ((size_t) h * n_ctx + a), row * ((size_t) h * n_ctx + b));
-    }
-    uint8_t * at(int h, int pos) { return &data[row * ((size_t) h * n_ctx + pos)]; }
-    const uint8_t * at(int h, int pos) const { return &data[row * ((size_t) h * n_ctx + pos)]; }
+    uint8_t * at(int h, int pos) { return seg[(unsigned) pos / KV_SEG] + from + row * ((size_t) h * KV_SEG + (unsigned) pos % KV_SEG); }
+    const uint8_t * at(int h, int pos) const { return const_cast<KvCache *>(this)->at(h, pos); }
 };
 
 inline void kv_put(int bits, const float * x, uint8_t * o) {

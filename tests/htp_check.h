@@ -264,14 +264,27 @@ static void qsa_file(Check * k, QsaFile * f) {
     for (int i = 0; i < 2; i++) f->right[i] = take(k, 4 * (4 * T * 256 + blocks * QID));
     f->sel = take(k, 4 * T * ((N / 4 + 31) / 32));
 }
-static QsaState qsa_state(const QsaFile * f) {   // 書き込む先の写し
-    const int N = f->P + f->T;
-    const size_t kv = 2 * (size_t) N * QROW, ip = N / 4 * 4 * QID;
-    QsaState s = { memalign(128, kv), memalign(128, kv), N, memalign(128, ip + 128), memalign(128, QRING * 4 * QID) };
-    if (s.k && s.v && s.ip && s.ring) memcpy(s.k, f->k, kv), memcpy(s.v, f->v, kv), memcpy(s.ip, f->ip, ip), memcpy(s.ring, f->ring, QRING * 4 * QID);
+static void qsa_free(QsaState * s) {
+    for (int i = 0; s->seg && s->seg[i]; i++) free(s->seg[i]);
+    free((void *) s->seg), free(s->ring);
+    *s = (QsaState) { 0, 0 };
+}
+static QsaState qsa_state(const QsaFile * f) {   // 書き込む先の写し。メモリが足りなければ seg は 0
+    const int N = f->P + f->T, segs = (N + QSEG - 1) / QSEG;
+    uint8_t ** seg = calloc(segs + 1, sizeof *seg);
+    QsaState s = { seg, memalign(128, QRING * 4 * QID) };
+    int ok = seg && s.ring;
+    for (int i = 0; ok && i < segs; i++) ok = (seg[i] = memalign(128, (size_t) QSEG * (4 * QROW + 128))) != 0;
+    if (!ok) return qsa_free(&s), s;
+    for (int a = 0, n; a < N; a += n) {
+        n = min_i(QSEG, N - a);
+        for (int k = 0; k < 2 * QKV; k++)
+            memcpy(kv_at(&s, k / QKV, k % QKV, a), (k < QKV ? f->k : f->v) + ((size_t) (k % QKV) * N + a) * QROW, (size_t) n * QROW);
+        memcpy(ip_at(&s, a / 4), f->ip + (size_t) (a / 4) * QID, (size_t) (n / 4) * 4 * QID);
+    }
+    memcpy(s.ring, f->ring, QRING * 4 * QID);
     return s;
 }
-static void qsa_free(QsaState * s) { free(s->k), free(s->v), free(s->ip), free(s->ring); }
 static void qsa_result(Check * k, const QsaFile * f, const QsaWork * w, const hf * y, const QsaState * st) {
     const int T = f->T, P = f->P, W = (f->s1 - f->s0) * 32, blocks = (P + T) / 4 - P / 4, words = ((P + T) / 4 + 31) / 32;
     char line[200];
@@ -284,10 +297,10 @@ static void qsa_result(Check * k, const QsaFile * f, const QsaWork * w, const hf
             const float *want = f->right[0] + (i < 2 ? (i * 2 + h) * T * 256 : 4 * T * 256), *cpu = f->right[1] + (want - f->right[0]);
             for (int t = 0; t < rows; t++)
                 for (int j = 0; j < n; j++) {
-                    const uint8_t * p = (i ? st->v : st->k) + ((size_t) h * st->n_ctx + P + t) * QROW;
+                    const uint8_t * p = kv_at(st, i == 1, h, P + t);
                     hf s = 0;
                     if (i < 2) memcpy(&s, p + 256 + j / 32 * 2, 2);
-                    const double x = i < 2 ? (float) s * (int8_t) p[j] : st->ip[(size_t) (P / 4 + t) * QID + j], y0 = want[t * n + j], z = cpu[t * n + j];
+                    const double x = i < 2 ? (float) s * (int8_t) p[j] : ip_at(st, P / 4 + t)[j], y0 = want[t * n + j], z = cpu[t * n + j];
                     d += (x - y0) * (x - y0), a += y0 * y0, c += (z - y0) * (z - y0);
                 }
         }
@@ -327,7 +340,7 @@ static int check_qsa(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     QsaState s = qsa_state(&f);
     hf *x = memalign(128, 2 * D * f.T), *y = memalign(128, 2 * D * f.T);
     void * room = memalign(128, qsa_room(f.P + f.T));
-    if (!x || !y || !room || !s.k || !s.v || !s.ip || !s.ring) return result(&k, 0, "no memory"), 1;
+    if (!x || !y || !room || !s.seg) return result(&k, 0, "no memory"), 1;
     qsa_work(&w, room, f.P + f.T);
     hmx_unit_scale(vtcm);
     Q6_bias_mxmem2_A(vtcm);

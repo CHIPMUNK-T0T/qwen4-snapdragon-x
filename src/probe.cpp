@@ -1,7 +1,7 @@
 // 調査用の機能。<tokens.txt> か -p などと一緒に、次のどれか1つを付ける
 //   --check 1            : step と prefill、先読みの検証と巻き戻しが、ビット単位で同じか。計算を変えたら必ず行う
-//   --npu-check 位置     : NPU と CPU の間で状態を往復させ、途中から NPU に戻す計算を確かめる。画像があれば、画像の後の文章の位置を確かめる
-//   --npu-repeat 回数    : NPU の結果が毎回同じか (NPU_REPEAT_DIR を指定すると、違った回の出力を残す)
+//   --npu-check 位置     : NPU だけ、NPU の途中から再開、CPU の続きを NPU、の3通りで読み、CPU だけの会話と比べる。画像があれば、画像の後の文章で行う
+//   --npu-repeat 回数    : NPU の結果が毎回同じか。--npu-logits 出力 を付けると、全トークン (末尾 4,096 まで) の logits を書く
 //   --both 生成数        : NPU が別の会話を読んでいる間に CPU で生成し、速さと、出力が単独のときと同じかを見る
 //   --deep 65536,131072  : 長い会話の速度とメモリ
 //   --bench 512,2048     : 先頭から指定の長さだけ読む速度と電力。他のプログラムの負荷も出す
@@ -46,11 +46,6 @@ static double kl(const std::vector<double> & p, const std::vector<double> & q) {
     double k = 0;
     for (int i = 0; i < N_VOCAB; i++) k += std::exp(p[i]) * (p[i] - q[i]);
     return k;
-}
-static size_t differing(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
-    size_t n = std::max(a.size(), b.size()) - std::min(a.size(), b.size());
-    for (size_t i = 0; i < std::min(a.size(), b.size()); i++) n += a[i] != b[i];
-    return n;
 }
 static int accepted(const Model::SpecStats & s) { return std::accumulate(s.hit, s.hit + SPEC_MAX, 0); }
 
@@ -102,7 +97,14 @@ static int check(Session & s) {
     }
     m.commit(c);
     auto same = [](const KvCache & x, const KvCache & y, int rows) {
-        return !memcmp(x.at(0, 0), y.at(0, 0), x.row * rows) && !memcmp(x.at(1, 0), y.at(1, 0), x.row * rows);
+        bool ok = true;
+        for (int h = 0; h < KV_HEADS; h++) each_part(rows, [&](int a, int n) { ok = ok && !memcmp(x.at(h, a), y.at(h, a), x.row * n); });
+        return ok;
+    };
+    auto same_keys = [](const BlockKeys & x, const BlockKeys & y, int rows) {
+        bool ok = true;
+        each_part(rows, [&](int a, int n) { ok = ok && !memcmp(x.at(a / POOL), y.at(a / POOL), (size_t) (n / POOL) * IDX_DIM * 4); });
+        return ok;
     };
     for (int il = 0; il < N_LAYER; il++)
         if (c.s[il] != e.s[il] || (is_attn(il) && (!same(c.k[il], e.k[il], n) || !same(c.v[il], e.v[il], n)))) {
@@ -112,9 +114,7 @@ static int check(Session & s) {
     printf("speculative: %d rounds, %d wrong drafts rolled back\n", rounds, back);
     for (int il = 0; il < N_LAYER; il++)
         if (a.s[il] != b.s[il] || a.conv[il] != b.conv[il]
-            || (is_attn(il)
-                && (!same(a.k[il], b.k[il], a.have) || !same(a.v[il], b.v[il], a.have)
-                    || memcmp(a.ip[il].data(), b.ip[il].data(), (size_t) (a.have / POOL + 1) * IDX_DIM * 4)))) {
+            || (is_attn(il) && (!same(a.k[il], b.k[il], a.have) || !same(a.v[il], b.v[il], a.have) || !same_keys(a.ip[il], b.ip[il], a.have)))) {
             bad++;
             printf("state differs in layer %d\n", il);
         }
@@ -123,173 +123,140 @@ static int check(Session & s) {
     return bad != 0;
 }
 
-// 画像の後の文章を NPU で読んだ KV を、CPU だけの KV と比べる。V は位置によらないので、K と検索キーのずれが V と同じ程度なら、位置は正しい
-static int npu_check_images(Session & s) {
-    Model & m = s.m;
-    const int n = (int) s.tok.size(), at = s.images.back().end();
-    auto state = [&] {
-        State x(n + 1, 16);
-        x.images = s.images;
-        return x;
-    };
-    State a = state(), b = state(), c = state();
-    m.prefill(a, s.tok.data(), n, 128, false);
-    m.prefill(b, s.tok.data(), at, 128, false);
-    s.read_npu(b, &s.tok[at], n - at);
-    for (int il : { 3, 7, 11, 39 }) {
-        double e[3] = {}, t[3] = {};   // K、V、検索キー
-        auto add = [&](int k, const float * x, const float * y, int w) {
-            for (int i = 0; i < w; i++) {
-                e[k] += (x[i] - y[i]) * (x[i] - y[i]);
-                t[k] += x[i] * x[i];
-            }
-        };
-        for (int i = at; i < n; i++)
-            for (int h = 0; h < KV_HEADS; h++) {
-                float x[HEAD_DIM], y[HEAD_DIM];
-                kv_get(16, a.k[il].at(h, i), x);
-                kv_get(16, b.k[il].at(h, i), y);
-                add(0, x, y, HEAD_DIM);
-                kv_get(16, a.v[il].at(h, i), x);
-                kv_get(16, b.v[il].at(h, i), y);
-                add(1, x, y, HEAD_DIM);
-            }
-        for (int p = (at + POOL - 1) / POOL; p < n / POOL; p++) add(2, &a.ip[il][(size_t) p * IDX_DIM], &b.ip[il][(size_t) p * IDX_DIM], IDX_DIM);
-        printf("layer %d, %d rows after the picture: K %.4f, V %.4f, pooled key %.4f relative error\n", il, n - at, std::sqrt(e[0] / t[0]),
-            std::sqrt(e[1] / t[1]), std::sqrt(e[2] / t[2]));
-    }
-    // 全体を書き出させ、画像の行も含めて位置と番号が残っているかを見る (違えば import_llama が例外にする)
-    m.prefill(c, s.tok.data(), at, 128, false);
-    std::vector<int32_t> pos(n);
-    for (int i = 0; i < n; i++) pos[i] = c.place(i).t;
-    const auto full = s.npu->prefill(s.tok.data(), n, nullptr, at, [&](int x, int y) { return m.export_llama(c, x, y); }, {}, pos.data());
-    m.import_llama(c, full.data(), full.size(), s.tok.data(), n);
-    printf("full copy from the NPU: positions of all %d rows match\n", c.pos);
-    return 0;
-}
-static int npu_check(Session & s) {
-    if (!s.images.empty()) return npu_check_images(s);
-    Model & m = s.m;
-    const std::vector<int> & tok = s.tok;
-    constexpr int TAIL = 64;
-    const int n = (int) tok.size() - TAIL - 1, room = n + TAIL + 6;
-    auto blob = s.npu->prefill(tok.data(), n);
-    State a(room, 16);
-    m.import_llama(a, blob.data(), blob.size(), tok.data(), n);
-    blob = m.export_llama(a);   // DeltaNet の状態は読み込み時に fp16 へ丸めるので、丸めた後の往復で比べる
-    m.import_llama(a, blob.data(), blob.size(), tok.data(), n);
-    const auto back = m.export_llama(a);
-    printf("size %zu / %zu\n", blob.size(), back.size());
-    const size_t first =
-        (size_t) (std::mismatch(blob.begin(), blob.begin() + (ptrdiff_t) std::min(blob.size(), back.size()), back.begin()).first - blob.begin());
-    if (blob == back) printf("round trip: every byte is the same\n");
-    else printf("bytes that differ %zu, first at %zu (search keys start near %zu)\n", differing(blob, back), first, blob.size() - (size_t) n * (10 * 512 + 24));
-    bool fine = blob == back;
-    for (int bits : { 16, 8 }) {   // 直接読む方式と、全体のコピー。NPU で2回読むので、まれな揺らぎでも違いが出る
-        State x(room, bits), y(room, bits);
-        const auto t = Clock::now();
-        m.read_npu(x, *s.npu, tok.data(), n);
-        const double took = seconds(t);
-        const auto full = s.npu->prefill(tok.data(), n);
-        m.import_llama(y, full.data(), full.size(), tok.data(), n);
-        size_t bad = differing(m.export_llama(x), m.export_llama(y));
-        for (int il = 3; il < N_LAYER; il += 4) bad += x.ik[il] != y.ik[il] || memcmp(x.ip[il].data(), y.ip[il].data(), (size_t) (n / POOL) * IDX_DIM * 4);
-        fine = fine && !bad;
-        printf("read directly in %.2f s, %d bit: %zu bytes differ from the full copy\n", took, bits, bad);
-        fflush(stdout);
-    }
-    struct Way {
-        const char * name;
-        State st;
-        double kl = 0;
-        int top = 0;
-    };
-    Way ways[] = { { "NPU, 8bit KV", State(room, 8) }, { "NPU resumed, 16bit KV", State(room, 16) }, { "NPU resumed, 8bit KV", State(room, 8) },
-        { "CPU only, 16bit KV", State(room, 16) } };
-    auto resume = [&](State & st, int mid) {
-        m.read_npu(st, *s.npu, tok.data(), mid);
-        const auto t = Clock::now();
-        m.read_npu(st, *s.npu, tok.data() + mid, n - mid);
-        printf("resumed at %d: %d tokens on the NPU %.2f s\n", mid, n - mid, seconds(t));
-        fflush(stdout);
-    };
-    m.import_llama(ways[0].st, blob.data(), blob.size(), tok.data(), n);
-    resume(ways[1].st, s.o.npu_check);
-    resume(ways[2].st, s.o.npu_check + 1);
-    m.prefill(ways[3].st, tok.data(), n, 128, false);
-    for (int i = 0; i < TAIL; i++) {
-        const auto p = log_softmax(m.step(a, tok[n + i]));
-        for (Way & w : ways) {
-            const auto q = log_softmax(m.step(w.st, tok[n + i]));
-            w.kl += kl(p, q);
-            w.top += best(p) == best(q);
-        }
-    }
-    for (const Way & w : ways) printf("%-24s KLD against one NPU pass %.4f, top1 %d/%d\n", w.name, w.kl / TAIL, w.top, TAIL);
-    return !fine;
-}
-
-static unsigned hash(const void * p, size_t bytes) {
-    uint64_t h = 14695981039346656037ull;
+static uint64_t mix(uint64_t h, const void * p, size_t bytes) {
     for (size_t i = 0; i + 8 <= bytes; i += 8) {
         uint64_t v;
         memcpy(&v, (const char *) p + i, 8);
         h = (h ^ v) * 1099511628211ull;
         h ^= h >> 29;
     }
+    return h;
+}
+constexpr uint64_t SEED = 14695981039346656037ull;
+static unsigned hash(const void * p, size_t bytes) {
+    const uint64_t h = mix(SEED, p, bytes);
     return (unsigned) (h ^ h >> 32);
 }
-static int npu_repeat(Session & s) {
+static uint64_t state_hash(const State & st) {   // 会話の中身すべて
+    uint64_t h = SEED;
+    for (int il = 0; il < N_LAYER; il++) {
+        if (!is_attn(il)) {
+            h = mix(h, st.s[il].data(), st.s[il].size() * 2);
+            for (int p = std::max(0, st.pos - GDN_CONV + 1); p < st.pos; p++) h = mix(h, &st.conv[il][(size_t) (p % CONV_RING) * GDN_CH], GDN_CH * 4);
+            continue;
+        }
+        each_part(st.pos, [&](int a, int n) {
+            for (int k = 0; k < KV_HEADS; k++) h = mix(mix(h, st.k[il].at(k, a), st.k[il].row * n), st.v[il].at(k, a), st.v[il].row * n);
+            h = mix(h, st.ip[il].at(a / POOL), (size_t) (n / POOL) * IDX_DIM * 4);
+        });
+        for (int p = std::max(0, st.pos - POOL); p < st.pos; p++) h = mix(h, &st.ik[il][(size_t) (p % IK_RING) * IDX_DIM], IDX_DIM * 4);
+    }
+    for (int p = std::max(0, st.pos - PLE_HIST); p < st.pos; p++) h = mix(h, &st.ple[(size_t) (p % PLE_RING) * HCD], HCD * 4);
+    return h;
+}
+// NPU で読んだ会話を、CPU だけで読んだ会話と比べる。KV の値と、続きの 64 トークンの予測。画像があれば、画像の後の文章だけを NPU で読む。
+// K と検索キーのずれが V と同じ程度なら、位置は正しい (V は位置によらない)
+static int npu_check(Session & s) {
     Model & m = s.m;
+    constexpr int TAIL = 64;
     const std::vector<int> & tok = s.tok;
-    const int n = (int) tok.size() - 1;
-    std::vector<uint8_t> state, state0;
-    std::vector<float> hidden, hidden0;
-    const char * dir = getenv("NPU_REPEAT_DIR");   // 指定したときは NPU だけを繰り返し、違った回の出力を残す
-    auto save = [&](int i) {
-        const std::string p = std::string(dir) + "/" + std::to_string(i);
-        for (const auto & [name, data, size] :
-            { std::tuple{ p + ".state", (const void *) state.data(), state.size() }, { p + ".hidden", (const void *) hidden.data(), hidden.size() * 4 } }) {
-            FILE * f = fopen(name.c_str(), "wb");
-            if (!f) throw std::runtime_error("cannot write " + name);
-            fwrite(data, 1, size, f);
-            fclose(f);
-        }
+    const int n = (int) tok.size() - TAIL - 1, text = s.images.empty() ? 0 : s.images.back().end(), at = std::max(s.o.npu_check, text);
+    if (at < 1 || at >= n) throw std::runtime_error("bad --npu-check");
+    struct Way {
+        const char * name;
+        State st;
+        double kl = 0;
+        int top = 0;
     };
-    for (int i = 0; i < s.o.npu_repeat; i++) {
-        state = s.npu->prefill(tok.data(), n, &hidden);
-        if (!i) {
-            state0 = state;
-            hidden0 = hidden;
+    Way ways[] = { { "CPU", s.state(1) }, { "CPU, 1e-6 off", s.state(1) }, { "NPU", s.state(1) }, { "NPU, resumed", s.state(1) },
+        { "CPU, then NPU", s.state(1) } };
+    auto cpu = [&](State & st, int to) {
+        if (to > st.pos) m.prefill(st, &tok[(size_t) st.pos], to - st.pos, 128, false);
+    };
+    auto npu = [&](State & st, int to) {
+        const int from = st.pos;
+        const auto t = Clock::now();
+        m.read_npu(st, *s.npu, &tok[(size_t) from], to - from);
+        printf("NPU: %d tokens after %d, %.3f s, state %016llx\n", to - from, from, seconds(t), (unsigned long long) state_hash(st));
+    };
+    cpu(ways[0].st, n);
+    cpu(ways[1].st, at);
+    for (auto & v : ways[1].st.conv)
+        for (float & x : v) x *= 1 + 1e-6f;   // 比較の物差し
+    cpu(ways[1].st, n);
+    cpu(ways[2].st, text), npu(ways[2].st, n);
+    cpu(ways[3].st, text), npu(ways[3].st, at + 5), npu(ways[3].st, n);
+    cpu(ways[4].st, at), npu(ways[4].st, n);
+    int bad = 0;
+    for (int w : { 2, 3, 4 })
+        for (int il : { 3, 7, 11, 39 }) {
+            const State &a = ways[0].st, &b = ways[w].st;
+            double e[3] = {}, t[3] = {};   // K、V、検索キー
+            auto add = [&](int k, const float * x, const float * y, int c) {
+                for (int i = 0; i < c; i++) {
+                    e[k] += (x[i] - y[i]) * (x[i] - y[i]);
+                    t[k] += x[i] * x[i];
+                }
+            };
+            for (int i = text; i < n; i++)
+                for (int k = 0; k < 2 * KV_HEADS; k++) {
+                    float x[HEAD_DIM], y[HEAD_DIM];
+                    kv_get(8, (k & 1 ? a.v : a.k)[il].at(k / 2, i), x);
+                    kv_get(8, (k & 1 ? b.v : b.k)[il].at(k / 2, i), y);
+                    add(k & 1, x, y, HEAD_DIM);
+                }
+            for (int p = (text + POOL - 1) / POOL; p < n / POOL; p++) add(2, a.ip[il].at(p), b.ip[il].at(p), IDX_DIM);
+            for (int k = 0; k < 3; k++) e[k] = std::sqrt(e[k] / t[k]);
+            bad += e[0] > 2 * e[1] + 0.02 || e[2] > 2 * e[1] + 0.02 || e[1] > 0.5;
+            printf("%s, layer %d: K %.4f, V %.4f, pooled key %.4f relative error\n", ways[w].name, il, e[0], e[1], e[2]);
         }
-        size_t d = 0, first = 0;
-        for (size_t j = 0; j < hidden.size(); j++)
-            if (memcmp(&hidden[j], &hidden0[j], 4) && !d++) first = j;
-        printf("NPU %d: state %08x hidden %08x, %zu hidden values differ (first token %zu)\n", i, hash(state.data(), state.size()),
-            hash(hidden.data(), hidden.size() * 4), d, first / HCD);
-        fflush(stdout);
-        if (dir && (!i || d || state != state0)) save(i);
+    for (int i = 0; i < TAIL; i++) {
+        std::vector<double> p;
+        for (Way & w : ways) {
+            const auto q = log_softmax(m.step(w.st, tok[(size_t) (n + i)]));
+            if (p.empty()) p = q;
+            w.kl += kl(p, q);
+            w.top += best(p) == best(q);
+        }
     }
-    for (int i = 0; i < (dir ? 0 : s.o.npu_repeat); i++) {   // 同じ NPU の出力を使って、CPU の生成だけを繰り返す
-        State st(n + s.o.n_gen + 16, s.o.kv);
-        m.import_llama(st, state0.data(), state0.size(), tok.data(), n);
-        m.warm_mtp(st, hidden0.data(), (int) (hidden0.size() / HCD));
-        const float * v = m.prefill(st, &tok[n], 1, s.o.batch);
-        const KvCache & k = st.k[MTP_LAYER];
-        const unsigned logits = hash(v, N_VOCAB * 4), cache = hash(k.at(0, 0), (size_t) (k.at(0, n) - k.at(0, 0)));
-        Model::SpecStats ss;
-        std::vector<int> out;
-        m.generate(
-            st, v, s.o.n_gen, s.o.draft,
-            [&](int x) {
-                out.push_back(x);
-                return true;
-            },
-            ss);
-        printf("CPU %d: logits %08x mtp cache %08x output %08x accepted %d/%d\n", i, logits, cache, hash(out.data(), out.size() * 4), accepted(ss), ss.drafted);
-        fflush(stdout);
+    for (const Way & w : ways) {
+        printf("%-16s KLD against the CPU %.4f, top1 %d/%d\n", w.name, w.kl / TAIL, w.top, TAIL);
+        bad += &w > &ways[1] && w.kl / TAIL > std::max(0.1, 2 * ways[1].kl / TAIL);   // 大きさは文章で変わるので、物差しとの比で見る
     }
-    return 0;
+    printf("%s\n", bad ? "MISMATCH" : "the NPU agrees with the CPU");
+    return bad != 0;
+}
+// 同じ入力を NPU で何度も読み、結果が毎回同じかを見る。--npu-logits があれば、1回目の残差から求めた logits を書く (tools/ref/kl.py で読む)
+static int npu_repeat(Session & s) {
+    const int n = (int) s.tok.size();
+    uint64_t first = 0;
+    int bad = 0;
+    for (int i = 0; i < s.o.npu_repeat; i++) {
+        State st = s.state(1);
+        std::vector<float> hidden;
+        const auto t = Clock::now();
+        s.m.read_npu(st, *s.npu, s.tok.data(), n, &hidden);
+        const double took = seconds(t);
+        const uint64_t h = mix(state_hash(st), hidden.data(), hidden.size() * 4);
+        if (!i) first = h;
+        bad += h != first;
+        printf("NPU %d: %016llx, %.1f tok/s\n", i, (unsigned long long) h, n / took);
+        if (i || s.o.npu_logits.empty()) continue;
+        const int rows = (int) (hidden.size() / HCD);
+        FILE * f = fopen(s.o.npu_logits.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write the logits");
+        const char name[] = "result_output";
+        const uint32_t len = sizeof name - 1, type = 0;
+        const int64_t ne[4] = { N_VOCAB, rows, 1, 1 };
+        fwrite(&len, 4, 1, f), fwrite(name, 1, len, f), fwrite(&type, 4, 1, f), fwrite(ne, 8, 4, f);
+        for (int a = 0; a < rows; a += SPEC_MAX) {
+            const int c = std::min(SPEC_MAX, rows - a);
+            fwrite(s.m.logits(&hidden[(size_t) a * HCD], c), 4, (size_t) c * N_VOCAB, f);
+        }
+        fclose(f);
+    }
+    printf("%s\n", bad ? "the results differ" : "the same every time");
+    return bad != 0;
 }
 
 // ---- 速度と電力 ----
@@ -328,9 +295,9 @@ static int both(Session & s) {
     const double g2 = generate(out2);
     reader.join();
     mt.stop("both", n + count);
-    printf("alone: generates %.1f, reads %.1f tok/s | together: %.1f, %.1f tok/s | same output %d, state bytes that differ %zu\n", g1, r1, g2, r2, out1 == out2,
-        differing(m.export_llama(a), m.export_llama(b)));
-    return out1 != out2;   // NPU の結果はまれに変わるので、読んだ側の違いは表示だけにする
+    const bool same = state_hash(a) == state_hash(b);
+    printf("alone: generates %.1f, reads %.1f tok/s | together: %.1f, %.1f tok/s | same output %d, same state %d\n", g1, r1, g2, r2, out1 == out2, same);
+    return out1 != out2 || !same;
 }
 // 先頭 2,048 トークン分の KV を複製して長さだけを作るので、出力の中身に意味はない。
 // 同じ行が並ぶと NPU の計算が約2割速く出るので、行の順と検索キーをばらばらにする
@@ -338,7 +305,8 @@ static void shuffle_rows(State & st, int n) {
     std::minstd_rand r(1);
     for (int il = 0; il <= MTP_LAYER; il++) {
         if (!is_attn(il)) continue;
-        for (size_t i = 0; i < (size_t) (n / POOL) * IDX_DIM; i++) st.ip[il][i] *= 0.5f + (float) r() / (float) r.max();
+        for (int b = 0; b < n / POOL; b++)
+            for (int i = 0; i < IDX_DIM; i++) st.ip[il].at(b)[i] *= 0.5f + (float) r() / (float) r.max();
         for (int h = 0; h < KV_HEADS; h++)
             for (int a = n - 1; a > 0; a--) {
                 const int c = (int) (r() % (uint32_t) (a + 1));
@@ -348,7 +316,8 @@ static void shuffle_rows(State & st, int n) {
 }
 static int deep(Session & s) {
     Model & m = s.m;
-    constexpr int B = 2048, ADD = 2048;
+    constexpr int B = 2048, ADD = 2048, PIECE = 1024;   // PIECE: 写す単位。小分けの境目をまたがない
+    static_assert(KV_SEG % PIECE == 0 && B % PIECE == 0);
     if ((int) s.tok.size() < B + 1) throw std::runtime_error("--deep needs more than 2048 tokens");
     State b(B + 1, s.o.kv);
     m.prefill(b, s.tok.data(), B, 128, false);
@@ -366,12 +335,12 @@ static int deep(Session & s) {
         }
         for (int il = 0; il <= MTP_LAYER; il++) {
             if (!is_attn(il)) continue;
-            for (int a = 0; a < n; a += B) {
+            for (int a = 0; a < n; a += PIECE) {
                 for (int h = 0; h < KV_HEADS; h++) {
-                    memcpy(st.k[il].at(h, a), b.k[il].at(h, 0), b.k[il].row * B);
-                    memcpy(st.v[il].at(h, a), b.v[il].at(h, 0), b.v[il].row * B);
+                    memcpy(st.k[il].at(h, a), b.k[il].at(h, a % B), b.k[il].row * PIECE);
+                    memcpy(st.v[il].at(h, a), b.v[il].at(h, a % B), b.v[il].row * PIECE);
                 }
-                memcpy(&st.ip[il][(size_t) (a / POOL) * IDX_DIM], &b.ip[il][0], (size_t) (B / POOL) * IDX_DIM * 4);
+                memcpy(st.ip[il].at(a / POOL), b.ip[il].at(a % B / POOL), (size_t) (PIECE / POOL) * IDX_DIM * 4);
             }
             st.ik[il] = b.ik[il];
         }
@@ -398,15 +367,30 @@ static int deep(Session & s) {
             try {
                 m.read_npu(st, *s.npu, s.tok.data(), ADD);
             } catch (const std::exception & e) { error = e.what(); }
-            const double all = seconds(t), work = all - npu.feed_s - npu.take_s - npu.open_s;
+            const double all = seconds(t);
             stop = true;
             watch.join();
-            printf("  NPU: %d tokens in %.2f s = to NPU %.2f + from NPU %.3f + setup %.2f + compute %.2f (%.1f tok/s), work memory %.2f GB %s\n", ADD, all,
-                npu.feed_s, npu.take_s, npu.open_s, work, ADD / work, after - low, error.c_str());
-            printf("  each 512:");
-            for (double x : npu.step_s) printf(" %.2f", x);
-            printf(" s\n");
+            const double * p = npu.part_s;
+            printf("  NPU: %d tokens in %.2f s (%.1f tok/s), computing %.2f, waking up %.3f, work memory %.2f GB %s\n", ADD, all, ADD / all, npu.pass_s,
+                npu.begin_s, after - low, error.c_str());
+            printf("  hyper-connections %.2f, DeltaNet %.2f, QSA %.2f, MoE %.2f, n-gram %.2f, the rest %.2f s\n", p[0], p[1], p[2], p[3], p[4], p[5]);
             fflush(stdout);
+        }
+        if (s.npu) {   // 短い追加をどちらで読むか (src/conversations.cpp の npu_is_better) を決めるための時間
+            const Mark back(st);
+            printf("  adding");
+            for (int c : { 64, 128, 256, 512, 1024 }) {
+                double took[2];
+                for (double & x : took) {
+                    const auto t = Clock::now();
+                    if (&x == took) m.read_npu(st, *s.npu, s.tok.data(), c);
+                    else m.prefill(st, s.tok.data(), c, 128, false);
+                    x = seconds(t);
+                    m.commit(st);
+                    back.restore(st);
+                }
+                printf(" %d: NPU %.2f CPU %.2f s%s", c, took[0], took[1], c == 1024 ? "\n" : ",");
+            }
         }
         auto t = Clock::now();
         m.prefill(st, s.tok.data(), 512, 128);

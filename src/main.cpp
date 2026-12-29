@@ -4,8 +4,8 @@
 // API として使う: qwen4 <model.gguf> --serve 8080 [--ctx 1会話の最大トークン数 (既定 262144)] [-n 返答の上限] [--think 既定の強さ] [--keep-free 空けておくメモリ MB (既定 2048)]。src/server.cpp
 // 番号の列で使う: qwen4 <model.gguf> <tokens.txt> [-n 生成数]。<|image_pad|> 1個が、--image の画像1枚になる
 //   共通: [-t スレッド数] [-tp 長い Prefill のスレッド数] [-b まとめるトークン数 (0 で1トークンずつ)] [--kv 16|8|4]
-//         [--mtp 先読み数 (生成時の既定は2、0で使わない)] [--mtp-model MTPのGGUF] [--npu llama.dllのフォルダー] [--npu-min N]
-//   照合: [--dump 途中結果.bin] [--dump-from 開始位置] (1トークンずつ計算する) [--state-out 状態.own] [--state-in NPUの状態]
+//         [--mtp 先読み数 (生成時の既定は2、0で使わない)] [--mtp-model MTPのGGUF] [--npu on|off|NPU のプログラムのフォルダー (番号の列で使うときの既定は off)] [--npu-min N]
+//   照合: [--dump 途中結果.bin] [--dump-from 開始位置] (1トークンずつ計算する) [--state-out 状態.own]
 //         [--image-dump 番号の列と画像の埋め込み] (tools/ref/vision_ref.cpp 用)
 // 調査用の機能 (--check、--bench、--multi など) は src/probe.cpp
 #include "cli.hpp"
@@ -41,8 +41,8 @@ void Session::read_npu(State & s, const int * add, int count) {
     std::vector<float> hidden;
     const int from = s.pos;
     m.read_npu(s, *npu, add, count, o.draft ? &hidden : nullptr);
-    fprintf(stderr, "NPU prefill %d tokens after %d, %.1f tok/s (to NPU %.3f s, from NPU %.3f s, setup %.3f s)\n", count, from, count / seconds(t), npu->feed_s,
-        npu->take_s, npu->open_s);
+    fprintf(stderr, "NPU prefill %d tokens after %d, %.1f tok/s (computing %.3f s, waking up %.3f s)\n", count, from, count / seconds(t), npu->pass_s,
+        npu->begin_s);
     if (!o.draft) return;
     t = Clock::now();
     m.warm_mtp(s, hidden.data(), (int) (hidden.size() / HCD));
@@ -97,21 +97,17 @@ static void dump_images(const std::string & path, const std::vector<int> & tok, 
     fclose(f);
 }
 
-// 指定が無いファイルの場所と先読み数を決める。long_input: 1回の質問でも、NPU の準備 (約28秒、約750 J) の元が取れる長さか
+// 指定が無いファイルの場所と先読み数を決める。long_input: 1回の質問でも、NPU の準備 (約10秒) の元が取れる長さか
 static void fill_defaults(Options & o, bool long_input) {
     const fs::path models = fs::path(o.model).parent_path() / "..";
     if (o.mmproj.empty()) o.mmproj = (models / "qwen4-mmproj" / "mmproj-Qwen4-35B-A3B-Q8_0.gguf").string();
     if (o.mtp_path.empty()) o.mtp_path = (models / "qwen4-mtp" / "mtp-Qwen4-35B-A3B-Q4_0.gguf").string();
-    if (o.npu_dir.empty() && o.files.empty() && (o.chat || o.port || long_input)) {   // 長い入力は NPU で読む (電力量が CPU の半分以下)
+    if (o.npu_dir == "on" || (o.npu_dir.empty() && o.files.empty() && (o.chat || o.port || long_input))) {   // 長い入力は NPU で読む (電力量が CPU の半分以下)
         wchar_t exe[1024];
         GetModuleFileNameW(nullptr, exe, 1024);
-        const fs::path d = fs::path(exe).parent_path() / "../../third_party/geniex-v0.14.0/sdk/sdk-windows-arm64/lib/llama_cpp";
-        std::error_code ec;
-        if (fs::exists(d / "llama.dll", ec)) {
-            o.npu_dir = fs::weakly_canonical(d).string();
-            fprintf(stderr, "preparing the NPU (about 28 s, --npu off to skip)\n");
-        } else fprintf(stderr, "NPU library not found, reading on the CPU\n");
-    }
+        o.npu_must = !o.npu_dir.empty();
+        o.npu_dir = (fs::path(exe).parent_path() / "../htp/device").lexically_normal().string();
+    } else o.npu_must = true;
     if (o.npu_dir == "off") o.npu_dir.clear();
     if (!o.mtp_bench.empty() || !o.multi.empty()) o.draft = 1;   // 先読み数は一覧で指定する。ここでは重みを載せるだけ
     if (o.draft < 0) {
@@ -231,7 +227,7 @@ static void write_state(const std::string & path, const State & st) {
                         kv_get(c->bits, c->at(h, p), x);
                         fwrite(x, 4, KV_DIM, f);
                     }
-            fwrite(st.ip[il].data(), 4, (size_t) (n / POOL) * IDX_DIM, f);
+            each_part(n / POOL * POOL, [&](int a, int c) { fwrite(st.ip[il].at(a / POOL), 4, (size_t) (c / POOL) * IDX_DIM, f); });
         } else {
             ring(st.conv[il], 3, CONV_RING, GDN_CH);
             const std::vector<float> x(st.s[il].begin(), st.s[il].end());
@@ -260,13 +256,6 @@ static int run(Session & s, const Tokenizer * tk) {
     if (s.npu && on_npu >= o.npu_min) {
         s.read(st, tok.data(), on_npu);
         print_memory("after NPU prefill");
-    }
-    if (!o.state_in.empty()) {   // NPU が先頭を処理した状態から続ける
-        const auto b = read_file(o.state_in);
-        const auto t = Clock::now();
-        s.m.import_llama(st, b.data(), b.size(), tok.data(), n);
-        fprintf(stderr, "imported %d tokens in %.3f s\n", st.pos, seconds(t));
-        if (st.pos == n && o.state_out.empty()) throw std::runtime_error("the prompt needs at least one token after the imported state");
     }
     const int from = st.pos, rest = n - from;
     const bool one_by_one = dump || !o.batch;
@@ -343,7 +332,8 @@ static int start(Options o) {
     if (!o.image_dump.empty()) dump_images(o.image_dump, tok, images);
 
     std::unique_ptr<Npu> npu;
-    if (!o.npu_dir.empty()) {
+    if (!o.npu_dir.empty() && o.kv != 8) fprintf(stderr, "the NPU needs the 8bit KV, reading on the CPU\n");
+    else if (!o.npu_dir.empty()) {
         print_memory("start");
         const auto t = Clock::now();
         std::unique_ptr<Meter> meter;
@@ -351,9 +341,14 @@ static int start(Options o) {
             meter = std::make_unique<Meter>();
             meter->start();
         }
-        npu = std::make_unique<Npu>(o.npu_dir, o.model);
+        try {
+            npu = std::make_unique<Npu>(o.npu_dir, o.model);
+            fprintf(stderr, "NPU ready in %.1f s\n", seconds(t));
+        } catch (const std::exception & e) {
+            if (o.npu_must) throw;
+            fprintf(stderr, "%s, reading on the CPU\n", e.what());
+        }
         if (meter) meter->stop("NPU load", 0);
-        fprintf(stderr, "NPU ready in %.1f s\n", seconds(t));
         print_memory("NPU loaded");
     }
     Model m(
@@ -374,7 +369,7 @@ int main(int argc, char ** argv) try {
         return 1;
     }
     const int r = qwen4::start(qwen4::parse_options(argc, argv));
-    fflush(stdout);   // NPU の DLL を使うと、終了時に書き残しが捨てられる
+    fflush(stdout);
     return r;
 } catch (const std::exception & e) {
     fprintf(stderr, "error: %s\n", e.what());

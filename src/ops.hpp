@@ -97,6 +97,12 @@ inline void score_blocks(const float * q, const float * key, int n, float * s) {
     for (; i + 2 <= n; i += 2) score_keys<2>(q, key + (size_t) i * IDX_DIM, s + i);
     if (i < n) score_keys<1>(q, key + (size_t) i * IDX_DIM, s + i);
 }
+inline void score_blocks(const float * q, const BlockKeys & key, int b, int n, float * s) {   // 塊 b から n 個。小分けの境目で分ける
+    for (int c; n; b += c, s += c, n -= c) {
+        c = std::min(n, BlockKeys::PER - b % BlockKeys::PER);
+        score_blocks(q, key.at(b), c, s);
+    }
+}
 // 点数の上位 TOP_BLOCKS 個 (同点は番号の小さいほう) の塊の位置を、昇順で cells に足す。s[0] は塊 b0 の点数で、n > TOP_BLOCKS
 inline void top_blocks(const float * s, int n, int b0, std::vector<int> & cells) {
     thread_local std::vector<float> v;

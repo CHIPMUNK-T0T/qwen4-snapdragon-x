@@ -46,24 +46,35 @@ static int power(Ctx * c, int on, HAP_dcvs_voltage_corner_t v) {
     note(c, "HVX and HMX power", r);
     return r;
 }
+// 使う間だけ、クロックを上げて VTCM と HMX を確保する (上げたままだと、待っている間も電力を使い、ほかのアプリも NPU を使えない)
+static int wake(Ctx * c) {
+    c->text[0] = 0;
+    int r = power(c, 1, HAP_DCVS_VCORNER_TURBO);
+    compute_res_attr_t a;
+    r |= HAP_compute_res_attr_init(&a) || HAP_compute_res_attr_set_vtcm_param_v2(&a, VTCM, VTCM, VTCM) || HAP_compute_res_attr_set_hmx_param(&a, 1);
+    if (!r) c->res = HAP_compute_res_acquire(&a, 1000000);
+    if (c->res) r = HAP_compute_res_attr_get_vtcm_ptr_v2(&a, (void **) &c->vtcm, &c->vtcm_size);
+    r = r || !c->res || !c->vtcm || c->vtcm_size < VTCM;
+    note(c, "8 MB of VTCM and HMX", r);
+    return r;
+}
+static void rest(Ctx * c) {
+    if (c->res) HAP_compute_res_release(c->res);
+    c->res = 0, c->vtcm = 0;
+    power(c, 0, HAP_DCVS_VCORNER_DISABLE);
+}
 AEEResult q4npu_open(const char * uri, remote_handle64 * h) {
     Ctx * c = calloc(1, sizeof *c);
     if (!c) return -1;
-    power(c, 1, HAP_DCVS_VCORNER_TURBO);
-    compute_res_attr_t a;
-    int r = HAP_compute_res_attr_init(&a) || HAP_compute_res_attr_set_vtcm_param_v2(&a, VTCM, VTCM, VTCM) || HAP_compute_res_attr_set_hmx_param(&a, 1);
-    if (!r) c->res = HAP_compute_res_acquire(&a, 1000000);
-    if (c->res) r = HAP_compute_res_attr_get_vtcm_ptr_v2(&a, (void **) &c->vtcm, &c->vtcm_size);
-    note(c, "8 MB of VTCM and HMX", r || !c->vtcm || c->vtcm_size < VTCM);
+    wake(c);
     *h = (remote_handle64) (uintptr_t) c;
     return 0;
 }
 static void all_free(void);
 AEEResult q4npu_close(remote_handle64 h) {
-    all_free();
     Ctx * c = (Ctx *) (uintptr_t) h;
-    if (c->res) HAP_compute_res_release(c->res);
-    power(c, 0, HAP_DCVS_VCORNER_DISABLE);
+    all_free();
+    rest(c);
     free(c);
     return 0;
 }
@@ -241,7 +252,7 @@ AEEResult q4npu_layer(
     if (ok && kind == 2) {
         const int N = a.P + a.T;
         l.kv = qsa_state(&a), room = memalign(128, qsa_room(N));
-        if ((ok = l.kv.k && l.kv.v && l.kv.ip && l.kv.ring && room)) qsa_work(&qsa, room, N);
+        if ((ok = l.kv.seg && room)) qsa_work(&qsa, room, N);
     }
     if (ok && kind == 3 && (ok = (l.prev = memalign(128, 2 * D * l.T)) != 0)) to_hf(g.y, l.prev, D * l.T);
     for (int i = 0; ok && (delta || kind == 3) && i < COPIES; i++) {
@@ -262,7 +273,7 @@ AEEResult q4npu_layer(
         if (delta) memcpy(end, state, 2 * more);
         else if (kind == 2)
             for (int i = 0; i < 2 * QKV; i++)
-                memcpy((uint8_t *) end + i * l.T * QROW, (i < QKV ? l.kv.k : l.kv.v) + ((size_t) (i % QKV) * l.kv.n_ctx + a.P) * QROW, l.T * QROW);
+                for (int t = 0; t < l.T; t++) memcpy((uint8_t *) end + (i * l.T + t) * QROW, kv_at(&l.kv, i / QKV, i % QKV, a.P + t), QROW);
         else if (kind == 3) memcpy(end, state, 2 * HS * D * l.T), memcpy(end + HS * D * l.T, l.hist[(reps - 1) % COPIES], 2 * HS * l.T);
         else memcpy(end, moe_work.r.id, 2 * more);
         if (!r) {
@@ -280,69 +291,81 @@ AEEResult q4npu_layer(
     return r;
 }
 
-// ---- 全体 ----
+// ---- 全体 (エンジンが使う) ----
 static struct {
-    int fd[LAY_LAYERS], kv_fd[LAY_LAYERS / 4], ready;
-    void *w[2], *kv, *ngram;   // 張ってある層 (番号の偶奇で分ける) と、QSA の層の KV
-    size_t w_size[2], kv_size;
+    int fd[LAY_LAYERS], seg_fd[LAY_LAYERS / 4][LAY_SEGS], state_fd, segs, ready, on;
+    void *w[2], *state, *ngram;   // w: 張ってある層 (番号の偶奇で分ける)
+    size_t w_size[2];
     void * room;
+    hf * res;   // 残差を返さないときの置き場所
     Pass p;
 } all;
-static void * attach(int fd, size_t size, int prot) {
+static void * attach(int fd, size_t at, size_t size, int prot) {
     if (fd < 0) return 0;
-    void * p = HAP_mmap2(0, size, prot, 0, fd, 0);
+    void * p = HAP_mmap2(0, size, prot, 0, fd, at);
     return p == (void *) -1 ? 0 : p;
 }
 static void detach(void ** p, size_t size) {
     if (*p) HAP_munmap2(*p, size);
     *p = 0;
 }
+static void flush(const void * p, size_t n) { qurt_mem_cache_clean((qurt_addr_t) p, n, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE); }
+static void close_segs(void) {
+    for (int i = 0; i < LAY_SEGS; i++) detach((void **) &all.p.seg[i], lay_seg_layer(QROW));
+}
 static const uint8_t * open_layer(void * ctx, int il) {
     (void) ctx;
     const int k = il & 1;
-    detach(&all.w[k], all.w_size[k]);
-    if (lay_is_qsa(il)) {
-        detach(&all.kv, all.kv_size);
-        if (!(all.kv = attach(all.kv_fd[il / 4], all.kv_size, HAP_PROT_READ | HAP_PROT_WRITE))) return 0;
-        all.p.kv = all.kv;
+    detach(&all.w[k], all.w_size[k]);   // 重みを先に張る。空いた跡に KV を張ると、重みが入る連続した番地が無くなりうる
+    all.w[k] = attach(all.fd[il], 0, all.w_size[k] = lay_layer_size(il), HAP_PROT_READ);
+    if (all.w[k] && lay_is_qsa(il)) {
+        const int size = lay_seg_layer(QROW), n = (all.p.P + all.p.T + LAY_SEG - 1) / LAY_SEG;
+        close_segs();
+        if (n > all.segs) return 0;
+        for (int i = 0; i < n; i++)
+            if (!(all.p.seg[i] = attach(all.seg_fd[il / 4][i], 0, size, HAP_PROT_READ | HAP_PROT_WRITE))) return 0;
     }
-    return all.w[k] = attach(all.fd[il], all.w_size[k] = lay_layer_size(il), HAP_PROT_READ);
+    return all.w[k];
 }
 static void all_free(void) {
     for (int k = 0; k < 2; k++) detach(&all.w[k], all.w_size[k]);
-    detach(&all.kv, all.kv_size), detach(&all.ngram, LAY_N_END);
-    free(all.p.state), free(all.p.x), free(all.p.y), free(all.p.past), free(all.room);
+    close_segs(), detach(&all.state, LAY_S_END), detach(&all.ngram, LAY_N_END);
+    free(all.p.x), free(all.p.y), free(all.p.past), free(all.room), free(all.res);
     memset(&all, 0, sizeof all);
 }
-AEEResult q4npu_start(remote_handle64 h, const int * fds, int n, int n_ctx) {
-    (void) h;
-    if (n != LAY_LAYERS + LAY_LAYERS / 4 + 1 || n_ctx < 8 || n_ctx % 8) return -1;
+AEEResult q4npu_start(remote_handle64 h, const int * fds, int n) {
+    if (n != LAY_LAYERS + 2) return -1;
     all_free();
-    memcpy(all.fd, fds, sizeof all.fd), memcpy(all.kv_fd, fds + LAY_LAYERS, sizeof all.kv_fd);
-    all.kv_size = lay_kv_size(n_ctx);
+    memcpy(all.fd, fds, sizeof all.fd), all.state_fd = fds[LAY_LAYERS + 1];
     Pass * p = &all.p;
-    p->open = open_layer, p->n_ctx = n_ctx, p->moe = &moe_work, p->gate = &delta_gate, p->qsa = &qsa;
-    p->state = memalign(128, LAY_S_END), p->x = memalign(128, 2 * D * LAY_T), p->y = memalign(128, 2 * D * LAY_T);
-    p->past = memalign(128, (size_t) 2 * (9 + PASS_STEP) * HS * D), all.room = memalign(128, qsa_room(n_ctx));
-    p->ngram = all.ngram = attach(fds[n - 1], LAY_N_END, HAP_PROT_READ);
-    if (!p->state || !p->x || !p->y || !p->past || !all.room || !p->ngram) return all_free(), -2;
-    memset(p->state, 0, LAY_S_END);
-    qsa_work(&qsa, all.room, n_ctx);
+    p->open = open_layer, p->flush = flush, p->moe = &moe_work, p->gate = &delta_gate, p->qsa = &qsa;
+    p->x = memalign(128, 2 * D * LAY_T), p->y = memalign(128, 2 * D * LAY_T), all.res = memalign(128, 2 * HS * D * LAY_T);
+    p->past = memalign(128, (size_t) 2 * (9 + PASS_STEP) * HS * D), all.room = memalign(128, qsa_room(LAY_CTX));
+    p->ngram = all.ngram = attach(fds[LAY_LAYERS], 0, LAY_N_END, HAP_PROT_READ);
+    if (!p->x || !p->y || !all.res || !p->past || !all.room || !p->ngram) return all_free(), -2;
     all.ready = 1;
+    rest((Ctx *) (uintptr_t) h);
     return 0;
 }
-AEEResult q4npu_sum(remote_handle64 h, int il, uint64 * total) {
-    (void) h;
-    if (!all.ready || il < 0 || il >= LAY_LAYERS) return -1;
-    const uint32_t * w = (const uint32_t *) open_layer(0, il);
-    if (!w) return -2;
-    uint64 s = 0;
-    const int n = lay_layer_size(il) / 4;
-    for (int i = 0; i < n; i++) {
-        if (i % 1024 == 0) Q6_dcfetch_A((void *) (w + i));
-        s += w[i];
-    }
-    *total = s;
+AEEResult q4npu_begin(remote_handle64 h, const int * fds, int size) {
+    enum { KINDS = LAY_LAYERS / 4 };
+    const int n = size / KINDS;
+    Ctx * c = (Ctx *) (uintptr_t) h;
+    if (!all.ready || all.on || n < 1 || n > LAY_SEGS || size != n * KINDS) return -1;
+    if (wake(c)) return rest(c), -2;
+    for (int k = 0; k < KINDS; k++) memcpy(all.seg_fd[k], fds + k * n, n * sizeof *fds);
+    all.segs = n;
+    all.p.state = all.state = attach(all.state_fd, 0, LAY_S_END, HAP_PROT_READ | HAP_PROT_WRITE);
+    if (!all.state) return rest(c), -3;
+    all.on = 1;
+    return 0;
+}
+AEEResult q4npu_end(remote_handle64 h) {
+    if (!all.on) return 0;
+    close_segs();
+    flush(all.state, LAY_S_END), detach(&all.state, LAY_S_END);
+    rest((Ctx *) (uintptr_t) h);
+    all.on = 0;
     return 0;
 }
 AEEResult q4npu_pass(remote_handle64 h, int P, int T, int layers, int threads, int plain, const unsigned char * emb, int en, const unsigned char * words,
@@ -350,21 +373,23 @@ AEEResult q4npu_pass(remote_handle64 h, int P, int T, int layers, int threads, i
     static Team team;
     Ctx * c = (Ctx *) (uintptr_t) h;
     Pass * p = &all.p;
-    if (!all.ready || !c->vtcm || threads < 1 || threads > TEAM_MAX || T < 1 || T > LAY_T || layers < 1 || layers > LAY_LAYERS || P < 0 || P + T > p->n_ctx)
+    if (!all.on || threads < 1 || threads > TEAM_MAX || T < 1 || T > LAY_T || layers < 1 || layers > LAY_LAYERS || P < 0 || P + T > all.segs * LAY_SEG)
         return -1;
-    if (en != 2 * D * T || wn != en || rn != (3 + T) * 64 * 4 || sn != en * HS || un != 6
+    if (en != 2 * D * T || wn != en || rn != (3 + T) * 64 * 4 || (sn && sn != en * HS) || un != 7
         || ((uintptr_t) emb | (uintptr_t) words | (uintptr_t) rot | (uintptr_t) res) % 128)
         return -3;
     if (moe_tiles(T, threads) > VTCM / HTP_TILE - 1 || ngram_tiles(PASS_STEP, threads) > VTCM / HTP_TILE - 1) return -4;
     memset(&team, 0, sizeof team);
     team.n = threads, team.plain = plain;
     p->P = P, p->T = T, p->layers = layers, p->failed = 0;
-    p->emb = (const hf *) emb, p->words = (const hf *) words, p->rot = (const float *) rot, p->res = (hf *) res;
+    p->emb = (const hf *) emb, p->words = (const hf *) words, p->rot = (const float *) rot, p->res = sn ? (hf *) res : all.res;
     memset(p->us, 0, sizeof p->us);
+    qsa_work(&qsa, all.room, P + T);
     hmx_unit_scale(c->vtcm);
     Job j[TEAM_MAX + 1];
     for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .pass = p, .team = &team };
     const int r = start(j, threads + 1);
     memcpy(us, p->us, sizeof p->us);
-    return r ? r : p->failed ? -5 : 0;
+    us[6] = r || p->failed ? 0 : P + T;   // 失敗の番号は、CPU に届くまでに 0 になることがある
+    return r || p->failed ? 1 : 0;
 }

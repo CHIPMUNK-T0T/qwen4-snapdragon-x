@@ -17,6 +17,7 @@ enum {
     QTOP = 512,
     QROW = 272,
     QRING = 64,
+    QSEG = 5120,
     QIH = 4,
     QID = 128
 };   // QB: 1ヘッド分 (256次元) のタイルの数
@@ -27,10 +28,13 @@ typedef struct {
     const float *kn, *qn, *ikn, *iqn;
 } Qsa;
 typedef struct {
-    uint8_t *k, *v;   // [2][n_ctx][QROW]
-    int n_ctx;
-    float *ip, *ring;   // 塊の検索キー [位置 / 4][128]、平均する前の値 [位置 % 64][128]
+    uint8_t * const * seg;   // [位置 / QSEG]。1つに { K [2][QSEG][QROW]、V [2][QSEG][QROW]、塊の検索キー fp32 [QSEG / 4][128] }
+    float * ring;   // 平均する前の検索キー [位置 % 64][128]
 } QsaState;
+static inline uint8_t * kv_at(const QsaState * s, int v, int h, int pos) {   // v: 0 なら K、1 なら V
+    return s->seg[pos / QSEG] + (size_t) ((v * QKV + h) * QSEG + pos % QSEG) * QROW;
+}
+static inline float * ip_at(const QsaState * s, int b) { return (float *) (s->seg[b / (QSEG / 4)] + (size_t) 2 * QKV * QSEG * QROW) + b % (QSEG / 4) * QID; }
 typedef struct {   // スレッドで共有する、VTCM でない作業場所
     HVX_Vector turn[QG][2][16], turn4[QT / 4 + 1][2];   // 回転の cos と sin。turn: タイルの並び、turn4: 塊の先頭の位置
     HVX_Vector top[QH][QG], sum[QH][QG];   // それまでの最大値 (fp16 [32行] を先頭に) と、重みの和 (fp32)
@@ -92,8 +96,8 @@ static inline void turn_tiles(uint8_t * tiles, const HVX_Vector r[2][16]) {   //
 }
 
 // ---- KV ----
-// 1ヘッド分のタイル QB 個の n 行を、8bit にして dst から並べる。倍率は 32次元ごと。丸め方は kv_put と同じ
-static inline void kv_rows(const uint8_t * tiles, int n, uint8_t * dst) {
+// 1ヘッド分のタイル QB 個の n 行を、8bit にして to[行] に書く。倍率は 32次元ごと。丸め方は kv_put と同じ
+static inline void kv_rows(const uint8_t * tiles, int n, uint8_t * const * to) {
     const HVX_Vector sign = Q6_Vh_vsplat_R(0x8000), half = Q6_Vh_vsplat_R(0x3800);
     for (int i = 0; i < (n + 1) / 2; i++) {
         HVX_Vector h[QB];
@@ -116,11 +120,11 @@ static inline void kv_rows(const uint8_t * tiles, int n, uint8_t * dst) {
         }
         for (int c = 0; c < 2; c++) {
             const HVX_VectorPair a = Q6_W_vdeal_VVR(h[4 * c + 1], h[4 * c], -2), b = Q6_W_vdeal_VVR(h[4 * c + 3], h[4 * c + 2], -2);
-            STORE(dst + 2 * i * QROW + c * 128) = Q6_Vb_vpack_VhVh_sat(Q6_V_lo_W(b), Q6_V_lo_W(a));
-            if (2 * i + 1 < n) STORE(dst + (2 * i + 1) * QROW + c * 128) = Q6_Vb_vpack_VhVh_sat(Q6_V_hi_W(b), Q6_V_hi_W(a));
+            STORE(to[2 * i] + c * 128) = Q6_Vb_vpack_VhVh_sat(Q6_V_lo_W(b), Q6_V_lo_W(a));
+            if (2 * i + 1 < n) STORE(to[2 * i + 1] + c * 128) = Q6_Vb_vpack_VhVh_sat(Q6_V_hi_W(b), Q6_V_hi_W(a));
         }
-        memcpy(dst + 2 * i * QROW + 256, d[0], sizeof d[0]);
-        if (2 * i + 1 < n) memcpy(dst + (2 * i + 1) * QROW + 256, d[1], sizeof d[1]);
+        memcpy(to[2 * i] + 256, d[0], sizeof d[0]);
+        if (2 * i + 1 < n) memcpy(to[2 * i + 1] + 256, d[1], sizeof d[1]);
     }
 }
 // 32行の K を、行列積の重み QB タイル (行 = 次元、列 = 位置) に開く
@@ -357,11 +361,11 @@ static inline void then_sum(Slot * s, Team * t) {
     }
 }
 // 合わせた列の j 番目のタイル (塊 8つ、32行) の番地。足りない所は 0 の行
-static inline void rows_of(const QsaRun * r, const uint8_t * base, int j, const uint8_t ** rows) {
+static inline void rows_of(const QsaRun * r, int v, int kv, int j, const uint8_t ** rows) {
     static const uint8_t none[QROW] __attribute__((aligned(128)));
     for (int i = 0; i < 32; i++) {
         const int b = j * 8 + i / 4, pos = b < r->w->n_cells ? r->w->cells[b] * 4 + i % 4 : r->P + r->T;
-        rows[i] = pos < r->P + r->T ? base + (size_t) pos * QROW : none;
+        rows[i] = pos < r->P + r->T ? kv_at(r->st, v, kv, pos) : none;
     }
 }
 static inline void rows_fetch(const uint8_t * const * rows) {   // 続いている行はまとめて頼む
@@ -391,12 +395,12 @@ static inline void mask_open(const QsaRun * r, int c, int g) {   // 32トーク�
 }
 static inline void chunk_open(const QsaRun * r, int kv, int c, int i, int threads) {   // i: K のタイルの列 CT 個、V のタイルの列 CT 個、組ごとのマスク G 個
     const int all = (r->w->n_cells + 7) / 8, J = min_i(CT, all - c * CT), v = i >= CT, j = i % CT;
-    const uint8_t *base = (v ? r->st->v : r->st->k) + (size_t) kv * r->st->n_ctx * QROW, *rows[32];
+    const uint8_t * rows[32];
     if (i >= 2 * CT) return mask_open(r, c, i - 2 * CT);
-    if (c == 0 && j + threads < J) rows_of(r, base, j + threads, rows), rows_fetch(rows);
-    if ((c + 1) * CT + j < all) rows_of(r, base, (c + 1) * CT + j, rows), rows_fetch(rows);   // 次の列を頼んでおく
+    if (c == 0 && j + threads < J) rows_of(r, v, kv, j + threads, rows), rows_fetch(rows);
+    if ((c + 1) * CT + j < all) rows_of(r, v, kv, (c + 1) * CT + j, rows), rows_fetch(rows);   // 次の列を頼んでおく
     if (j >= J) return;
-    rows_of(r, base, c * CT + j, rows);
+    rows_of(r, v, kv, c * CT + j, rows);
     if (v) {
         uint8_t * to = r->chunk[c & 1] + (CT * QB + j) * HTP_TILE;
         v_open(rows, to, J);
@@ -440,9 +444,11 @@ static inline void qsa_keys(const QsaRun * r, uint8_t * t, uint8_t * wgt, Team *
         for (int h = 0; h < QKV; h++) {
             norm_tiles(a + h * QB * HTP_TILE, QB, w->wn[0], 1);
             turn_tiles(a + h * QB * HTP_TILE, w->turn[g]);
-            const size_t at = ((size_t) h * r->st->n_ctx + P + g * 32) * QROW;
-            kv_rows(a + h * QB * HTP_TILE, k, r->st->k + at);
-            kv_rows(a + (QKV + h) * QB * HTP_TILE, k, r->st->v + at);
+            for (int v = 0; v < 2; v++) {
+                uint8_t * to[32];
+                for (int i = 0; i < k; i++) to[i] = kv_at(r->st, v, h, P + g * 32 + i);
+                kv_rows(a + (v * QKV + h) * QB * HTP_TILE, k, to);
+            }
         }
         tiles_to_rows(a + N * HTP_TILE, 1, k, w->raw[3 + g * 32]);
     }
@@ -465,7 +471,7 @@ static inline void qsa_keys(const QsaRun * r, uint8_t * t, uint8_t * wgt, Team *
         const HVX_Vector a = LOAD(f), b = LOAD(f + 32), cs = w->turn4[i][0], sn = w->turn4[i][1];
         STORE(f) = SF(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, cs), Q6_Vqf32_vmpy_VsfVsf(b, sn)));
         STORE(f + 32) = SF(ADDQ(Q6_Vqf32_vmpy_VsfVsf(a, sn), Q6_Vqf32_vmpy_VsfVsf(b, cs)));
-        for (int c = 0; c < QID; c += 32) STORE(r->st->ip + (size_t) (b0 + i) * QID + c) = LOAD(f + c);
+        for (int c = 0; c < QID; c += 32) STORE(ip_at(r->st, b0 + i) + c) = LOAD(f + c);
     }
     meet(team, id);
     if (id == 0)
@@ -496,8 +502,8 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
             for (int b; (b = grab(team)) < B;) {
                 Slot * s = slot_take(team, id);
                 uint8_t * d = wgt + (s - team->slot[id]) * UNIT * HTP_TILE;
-                const float * ip = r->st->ip + (size_t) b * 32 * QID;
-                if (b + team->n < B) fetch((const uint8_t *) (ip + team->n * 32 * QID), 4 * QID * min_i(32, last - (b + team->n) * 32) & ~127);
+                const float * ip = ip_at(r->st, b * 32);
+                if (b + team->n < B) fetch((const uint8_t *) ip_at(r->st, (b + team->n) * 32), 4 * QID * min_i(32, last - (b + team->n) * 32) & ~127);
                 ip_open(ip, min_i(32, last - b * 32), d);
                 s->mul = (Mul) { iq + g * QIH * 4 * HTP_TILE, d, d + 4 * HTP_TILE, 4, 4, k * QIH, 1, 1 };
                 s->then = then_score, s->h = (void *) &o, s->k = b;

@@ -3,7 +3,8 @@
 #include "layout.h"
 #include "ngram.h"
 #include "qsa.h"
-_Static_assert(LAY_PART == KD * KF * Q4T_BYTES && LAY_TILE8 == Q8T_BYTES && LAY_ROW == QROW && LAY_T == T_MAX, "layout.h and the kernels differ");
+_Static_assert(
+    LAY_PART == KD * KF * Q4T_BYTES && LAY_TILE8 == Q8T_BYTES && LAY_ROW == QROW && LAY_SEG == QSEG && LAY_T == T_MAX, "layout.h and the kernels differ");
 _Static_assert(LAY_HC_INJ - LAY_HC_DOWN == HR * HS * HC_STRIP && LAY_S_HIST == 2 * GV * GD * GD && LAY_S_SIZE - LAY_S_HIST == 2 * 3 * GC,
     "layout.h and the kernels differ");
 
@@ -11,11 +12,11 @@ enum { PASS_STEP = 256 };   // MoE 以外は、VTCM の広さのためにこの�
 typedef struct {
     // 用意するもの
     const uint8_t * (*open)(
-        void *, int);   // 層 il の重みを張って、番地を返す。失敗なら 0。QSA の層なら kv も入れる。返した番地は、その次の層を張り終えるまで使える
+        void *, int);   // 層 il の重みを張って、番地を返す。失敗なら 0。QSA の層なら seg も入れる。返した番地は、その次の層を張り終えるまで使える
+    void (*flush)(const void *, size_t);   // 書いた所を CPU から見えるようにする
     void * ctx;
     const uint8_t * ngram;
-    uint8_t *state, *kv;   // layout.h の並び。kv は今の QSA の層の分
-    int n_ctx;
+    uint8_t *state, *seg[LAY_SEGS];   // layout.h の並び。seg は今の QSA の層の分
     hf *x, *y, *past;   // 作業用。[T][D]、[T][D]、[9 + PASS_STEP][4 * D]
     MoeWork * moe;
     DeltaGate * gate;
@@ -71,10 +72,14 @@ static void pass_run(Pass * p, uint8_t * vtcm, Team * team, int id) {
             if (lay_is_qsa(il)) {
                 const Qsa q = { m, w + LAY_Q_O, w + LAY_Q_K, w + LAY_Q_V, (const uint16_t *) (w + LAY_Q_IK), (const uint16_t *) (w + LAY_Q_IQ),
                     (const float *) (w + LAY_Q_KN), (const float *) (w + LAY_Q_QN), (const float *) (w + LAY_Q_IKN), (const float *) (w + LAY_Q_IQN) };
-                uint8_t * kv = p->kv;
-                const size_t half = (size_t) 2 * p->n_ctx * QROW;
-                QsaState s = { kv, kv + half, p->n_ctx, (float *) (kv + 2 * half), (float *) st };
+                QsaState s = { p->seg, (float *) st };
                 qsa_net(&q, p->x, p->rot + a * 64, p->P + a, n, &s, 0, QH, 0, KD, y, p->qsa, vtcm, &tab, team, id);
+                if (id == 0)
+                    for (int from = p->P + a, end = from + n, to; from < end; from = to) {   // 小分けの境目で分ける
+                        to = min_i(end, (from / QSEG + 1) * QSEG);
+                        for (int k = 0; k < 2 * QKV; k++) p->flush(kv_at(&s, k / QKV, k % QKV, from), (size_t) (to - from) * QROW);
+                        p->flush(ip_at(&s, from / 4), (size_t) ((to + 3) / 4 - from / 4) * QID * 4);
+                    }
                 PASS_TIME(2)
             } else {
                 const Delta d = { m, w + LAY_D_OUT, (const uint16_t *) (w + LAY_D_BA), (const hf *) (w + LAY_D_CONV), (const float *) (w + LAY_D_NORM),

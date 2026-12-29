@@ -23,8 +23,9 @@ struct Options : ServeOptions {
     int n_gen = 0;   // 生成する数の上限
     int threads = 8, wide = 12, batch = 128;
     std::string npu_dir, mtp_path;
+    bool npu_must = false;   // NPU を使えないときに、CPU に切り替えずに終わる
     // 調査用 (probe.cpp)
-    std::string dump, image_dump, state_in, state_out, bench, deep, multi, mtp_dump, mtp_bench;
+    std::string dump, image_dump, state_out, bench, deep, multi, npu_logits, mtp_dump, mtp_bench;
     int dump_from = 0, check = 0, both = 0, npu_check = 0, npu_repeat = 0, kv_from = 0;
 };
 Options parse_options(int argc, char ** argv);

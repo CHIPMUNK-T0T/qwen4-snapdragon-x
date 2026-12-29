@@ -1,30 +1,23 @@
 #include "ops.hpp"
+#include "htp/layout.h"
 #include <algorithm>
 
 namespace qwen4 {
-State::State(int n, int kv_bits) : n_ctx(n), ple(PLE_RING * HCD, 0.0f), h(HCD, 0.0f) {
+State::State(int n, int kv_bits)
+    : n_ctx(n), kv(n, token_bytes(kv_bits) / (N_LAYER / 4 + 1) * KV_SEG, N_LAYER / 4 + 1), ple(PLE_RING * HCD, 0.0f), h(HCD, 0.0f) {
+    const size_t half = KV_HEADS * KV_SEG * kv_row_bytes(kv_bits);
     for (int il = 0; il <= N_LAYER; il++) {
         if (is_attn(il)) {
-            k[il].init(kv_bits, KV_HEADS, n);
-            v[il].init(kv_bits, KV_HEADS, n);
+            uint8_t * const * seg = kv.layer(il / 4);   // 先読みの層は最後
+            k[il].init(kv_bits, seg, 0);
+            v[il].init(kv_bits, seg, half);
             ik[il].resize((size_t) IK_RING * IDX_DIM);
-            ip[il] = Lazy<float>((size_t) (n / POOL + 1) * IDX_DIM);
+            ip[il] = { 2 * half, seg };
         } else {
             s[il].assign(GDN_V * GDN_DIM * GDN_DIM, 0.0f);
             conv[il].assign(CONV_RING * GDN_CH, 0.0f);
         }
     }
-}
-void State::room(int n) {
-    if (n <= have) return;
-    n = std::min(n_ctx, (n + ROOM - 1) / ROOM * ROOM);
-    for (int il = 0; il <= N_LAYER; il++)
-        if (is_attn(il)) {
-            k[il].room(have, n);
-            v[il].room(have, n);
-            ip[il].commit((size_t) (have / POOL) * IDX_DIM, (size_t) (n / POOL + 1) * IDX_DIM);
-        }
-    have = n;
 }
 
 // 環状の履歴のうち、位置 pos の直前の n 行だけを写す
@@ -78,11 +71,15 @@ Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens
             const size_t n = st.k[il].row * (size_t) st.pos;
             k[il].resize(n * KV_HEADS);
             v[il].resize(n * KV_HEADS);
-            for (int h = 0; h < KV_HEADS; h++) {
-                memcpy(&k[il][n * h], st.k[il].at(h, 0), n);
-                memcpy(&v[il][n * h], st.v[il].at(h, 0), n);
-            }
-            ip[il].assign(st.ip[il].data(), st.ip[il].data() + (size_t) (st.pos / POOL + 1) * IDX_DIM);
+            ip[il].resize((size_t) (st.pos / POOL) * IDX_DIM);
+            each_part(st.pos, [&](int a, int c) {
+                const size_t row = st.k[il].row;
+                for (int h = 0; h < KV_HEADS; h++) {
+                    memcpy(&k[il][n * h + row * a], st.k[il].at(h, a), row * c);
+                    memcpy(&v[il][n * h + row * a], st.v[il].at(h, a), row * c);
+                }
+                std::copy_n(st.ip[il].at(a / POOL), (size_t) (c / POOL) * IDX_DIM, ip[il].begin() + (size_t) (a / POOL) * IDX_DIM);
+            });
         }
 }
 void Prefix::load(State & st) const {
@@ -92,11 +89,14 @@ void Prefix::load(State & st) const {
         if (is_attn(il)) {
             const size_t n = st.k[il].row * tokens.size();
             if (n * KV_HEADS != k[il].size()) throw std::runtime_error("the prefix has another KV format");
-            for (int h = 0; h < KV_HEADS; h++) {
-                memcpy(st.k[il].at(h, 0), &k[il][n * h], n);
-                memcpy(st.v[il].at(h, 0), &v[il][n * h], n);
-            }
-            std::copy(ip[il].begin(), ip[il].end(), &st.ip[il][0]);
+            each_part((int) tokens.size(), [&](int a, int c) {
+                const size_t row = st.k[il].row;
+                for (int h = 0; h < KV_HEADS; h++) {
+                    memcpy(st.k[il].at(h, a), &k[il][n * h + row * a], row * c);
+                    memcpy(st.v[il].at(h, a), &v[il][n * h + row * a], row * c);
+                }
+                std::copy_n(ip[il].begin() + (size_t) (a / POOL) * IDX_DIM, (size_t) (c / POOL) * IDX_DIM, st.ip[il].at(a / POOL));
+            });
         }
     st.tokens = tokens;
     st.images = images;
@@ -180,17 +180,16 @@ void Model::load(const std::string & path, const Shared & shared, const std::str
         small_.emplace_back((const float *) t.data, (const float *) t.data + (size_t) a * b);
         return (const float *) small_.back().data();
     };
-    // NPU 用のメモリにある重みをそのまま使う。並びが想定どおりかを、元のファイルと数行だけ比べる
+    // NPU と共有するメモリにある重みをそのまま使う。並びが想定どおりかを、元のファイルと数行だけ比べる
     auto borrow = [&](Mat & m, const std::string & name, const Tensor & t) {
         const Type y = t.type == Q4_K ? Q4_T : Q8_T;
         if (t.type != Q4_K && t.type != Q8_0) throw std::runtime_error("cannot share " + name);
         m = { y, (int) t.ne[0], (int) t.ne[1], shared(name), tile_stride(y, (int) t.ne[0]) };
-        const size_t one = m.stride * ((m.m + 31) / 32);
         const int es = (int) t.ne[2];
         for (int e : { 0, es * 137 / 256, es - 1 })
             for (int r : { 0, m.m / 2 + 5, m.m - 1 })
                 if (!(y == Q4_T ? same_q4t_row : same_q8t_row)(
-                        m.p + one * e + m.stride * (r / 32), r % 32, t.data + row_bytes(t.type, m.n) * ((size_t) m.m * e + r), m.n))
+                        m.p + (size_t) LAY_EXPERT * e + m.stride * (r / 32), r % 32, t.data + row_bytes(t.type, m.n) * ((size_t) m.m * e + r), m.n))
                     throw std::runtime_error("unexpected NPU weight layout: " + name);
     };
     std::vector<std::vector<uint16_t>> routers;
@@ -202,18 +201,18 @@ void Model::load(const std::string & path, const Shared & shared, const std::str
         const std::string p = "blk." + std::to_string(il) + ".";
         Layer & l = l_[il];
         const bool share = shared && il != MTP_LAYER;
-        auto w = [&](Mat & m, const char * n, int a, int b) {
-            const Tensor & t = g.get(p + n + ".weight", a, b);
+        auto w = [&](Mat & m, const char * n, int a, int b, int rows = 0) {   // rows: 先頭のこの行数だけ
+            Tensor t = g.get(p + n + ".weight", a, b);
+            if (rows) t.ne[1] = rows;
             if (share && (t.type == Q4_K || t.type == Q8_0)) borrow(m, p + n + ".weight", t);
             else place(m, t);
         };
         auto down = [&](Hc & h, const char * n) {
-            w(h.down, n, HCD, HC_RANK + HC);
+            w(h.down, n, HCD, HC_RANK + HC, share ? HC_RANK : 0);
             if (h.down.tiled()) {
                 Tensor t = g.get(p + n + ".weight", HCD, HC_RANK + HC);
                 t.data += row_bytes(t.type, HCD) * HC_RANK;
                 t.ne[1] = HC;
-                h.down.m = HC_RANK;
                 place(h.inj, t);
             }
         };
@@ -265,7 +264,7 @@ void Model::load(const std::string & path, const Shared & shared, const std::str
             borrow(l.gate, p + "ffn_gate_exps.weight", eg);
             borrow(l.up, p + "ffn_up_exps.weight", eu);
             borrow(l.down, p + "ffn_down_exps.weight", ed);
-            l.expert_stride = l.gate.stride * l.gate.groups();
+            l.expert_stride = LAY_EXPERT;
             continue;
         }
         const size_t base = size;
@@ -454,11 +453,11 @@ void Model::hc_mix(const Hc & h, const float * res, float * out, float * inject)
 }
 
 // 直前2トークンまでの並びで表を引き、残差に足す
-void Model::ngram(const State & st, int pos, float * emb) const {
-    int64_t ctx[PLE_NGRAM] = { st.tokens[pos] };
+void Model::ngram_rows(const int32_t * tok, int pos, const uint8_t ** rows) const {
+    int64_t ctx[PLE_NGRAM] = { tok[pos] };
     bool cut = false;
     for (int s = 1; s < PLE_NGRAM; s++) {
-        const int64_t t = pos - s >= 0 ? st.tokens[pos - s] : -1;
+        const int64_t t = pos - s >= 0 ? tok[pos - s] : -1;
         cut = cut || t < 0 || t == eos_;
         ctx[s] = cut ? eos_ : t;
     }
@@ -466,8 +465,13 @@ void Model::ngram(const State & st, int pos, float * emb) const {
         uint64_t mixed = 0;
         for (int j = 0; j < n; j++) mixed ^= (uint64_t) ctx[j] * (uint64_t) mult_[j];
         for (int g = 0; g < PLE_HEADS / (PLE_NGRAM - 1); g++, h++)
-            decode_row(table_.type, table_.data + row_bytes(table_.type, PLE_DIM) * (mixed % (uint64_t) size_[h] + off_[h]), emb + h * PLE_DIM, PLE_DIM);
+            rows[h] = table_.data + row_bytes(table_.type, PLE_DIM) * (mixed % (uint64_t) size_[h] + off_[h]);
     }
+}
+void Model::ngram(const int32_t * tok, int pos, float * emb) const {
+    const uint8_t * rows[PLE_HEADS];
+    ngram_rows(tok, pos, rows);
+    for (int h = 0; h < PLE_HEADS; h++) decode_row(table_.type, rows[h], emb + h * PLE_DIM, PLE_DIM);
 }
 void Model::ple_gate(int s, const float * res, const float * val, float * key, float * now) const {
     float q[D];
@@ -479,7 +483,7 @@ void Model::ple_gate(int s, const float * res, const float * val, float * key, f
 }
 void Model::ple(State & st) {
     std::vector<float> emb(PLE_HEADS * PLE_DIM), key(HCD), val(D), add(HCD);
-    ngram(st, st.pos, emb.data());
+    ngram(st.tokens.data(), st.pos, emb.data());
     if (tap) tap("ple_embd", -1, emb.data(), (int) emb.size());
     in_.set(emb.data(), PLE_HEADS * PLE_DIM);
     in_.prepare(ple_key_.type);
@@ -575,7 +579,7 @@ void Model::attention(State & st, int il, const float * x, float * y) {
     const Job jobs[] = { { l.q, &in_, qg }, { l.k, &in_, k }, { l.v, &in_, v }, { l.ik, &in_, raw(pos) }, { l.iq, &in_, iq } };
     mul(jobs, scored ? 5 : 4);
     // 参照する位置を選ぶ: 4トークンの塊を上位512個 + まだ4個に満たない末尾
-    if ((pos + 1) % POOL == 0) block_key([&](int t) { return raw(pos - t); }, l.ikn, st.place(pos - POOL + 1), &st.ip[il][(size_t) (n_block - 1) * IDX_DIM]);
+    if ((pos + 1) % POOL == 0) block_key([&](int t) { return raw(pos - t); }, l.ikn, st.place(pos - POOL + 1), st.ip[il].at(n_block - 1));
     thread_local std::vector<int> cells;
     cells.clear();   // 参照する位置 (昇順)
     if (scored) {
@@ -585,7 +589,7 @@ void Model::attention(State & st, int il, const float * x, float * y) {
         }
         thread_local std::vector<float> score;
         score.resize(n_block);
-        pool_.chunks(n_block, 128, [&, s = score.data()](int a, int b) { score_blocks(iq, &st.ip[il][(size_t) a * IDX_DIM], b - a, s + a); });
+        pool_.chunks(n_block, 128, [&, s = score.data()](int a, int b) { score_blocks(iq, st.ip[il], a, b - a, s + a); });
         if (tap) tap("indexer_score", il, score.data(), n_block);
         if (select) top_blocks(score.data(), n_block, 0, cells);
     }

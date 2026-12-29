@@ -67,8 +67,10 @@ static int run(char ** argv, int argc) {
         }
     // CPU
     KvCache K, V;
-    K.init(8, KV_HEADS, N), V.init(8, KV_HEADS, N);
-    K.room(0, N), V.room(0, N);
+    const size_t half = KV_HEADS * KV_SEG * kv_row_bytes(8);
+    KvSegments seg(N, 2 * half, 1);
+    seg.room(N);
+    K.init(8, seg.layer(0), 0), V.init(8, seg.layer(0), half);
     std::vector<float> ik((size_t) N * IDX_DIM), ip((size_t) N / POOL * IDX_DIM + 1), cpu((size_t) T * (s1 - s0) * 32), qg, iq;
     std::vector<std::vector<float>> kr(N), vr(N), ir(N);
     parallel(0, N, [&](int t) {
@@ -192,7 +194,10 @@ static int run(char ** argv, int argc) {
     // 状態。P からの分は 0 にしておく
     const Bytes zero(K.row * T, 0);
     for (const KvCache * c : { &K, &V })
-        for (int h = 0; h < KV_HEADS; h++) put(c->at(h, 0), c->row * P), put(zero.data(), zero.size());
+        for (int h = 0; h < KV_HEADS; h++) {
+            each_part(P, [&](int a, int n) { put(c->at(h, a), c->row * n); });
+            put(zero.data(), zero.size());
+        }
     std::vector<float> start((size_t) N / POOL * IDX_DIM, 0), ring((size_t) RING * IDX_DIM, 0);
     std::copy(ip.begin(), ip.begin() + (size_t) (P / POOL) * IDX_DIM, start.begin());
     for (int t = std::max(0, P - RING); t < P; t++) std::copy(ir[t].begin(), ir[t].end(), &ring[(size_t) (t % RING) * IDX_DIM]);

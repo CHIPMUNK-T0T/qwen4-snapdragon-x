@@ -1,0 +1,14 @@
+21:37:11 llama decode ja1 draft 0: 26.2 tok/s, 47.4 W, 1.81 J/token, other 0.23
+21:37:29 llama decode en1 draft 0: 26.1 tok/s, 48.0 W, 1.84 J/token, other 0.17
+21:37:47 llama decode code draft 0: 26.5 tok/s, 46.6 W, 1.76 J/token, other 0.17
+21:38:33 llama decode ja1 draft 2: 22.3 tok/s, 51.0 W, 2.29 J/token, other 0.18
+21:38:51 llama decode en1 draft 2: 27.2 tok/s, 51.3 W, 1.89 J/token, other 0.3
+21:39:07 llama decode code draft 2: 34.3 tok/s, 52.0 W, 1.52 J/token, other 0.16
+21:41:02 own-npu 4 long: {'sec': 85.1, 'watt': 49.5, 'joule': 4214, 'other': 0.35} read 36388 wrote 459 first [37.6, 58.3, 73.0, 81.4] end [71.0, 80.2, 80.6, 85.1]
+21:41:39 own-npu long + chats: {'sec': 28.5, 'watt': 45.7, 'joule': 1303, 'other': 0.37} read 9426 first 27.8 chats done 9 tokens 816
+21:48:11 llama 4 long: {'sec': 346.4, 'watt': 45.0, 'joule': 15599, 'other': 0.23} read 36384 wrote 512 first [141.4, 211.5, 307.7, 330.0] end [345.4, 345.8, 346.2, 346.4]
+21:49:47 llama long + chats: {'sec': 88.0, 'watt': 46.4, 'joule': 4082, 'other': 0.34} read 9425 first 86.3 chats done 0 tokens 0
+21:55:04 own-cpu 4 long: {'sec': 289.9, 'watt': 42.7, 'joule': 12367, 'other': 0.28} read 36388 wrote 498 first [264.8, 264.8, 276.4, 280.8] end [289.0, 289.6, 289.9, 289.9]
+21:56:41 own-cpu long + chats: {'sec': 89.3, 'watt': 42.7, 'joule': 3809, 'other': 0.29} read 9426 first 88.1 chats done 5 tokens 478
+21:58:39 own-npu 4 long: {'sec': 89.4, 'watt': 43.2, 'joule': 3866, 'other': 0.34} read 36388 wrote 476 first [44.8, 67.0, 75.8, 86.0] end [82.4, 82.8, 84.8, 89.4]
+21:59:16 own-npu long + chats: {'sec': 28.1, 'watt': 47.3, 'joule': 1327, 'other': 0.31} read 9426 first 27.2 chats done 9 tokens 816

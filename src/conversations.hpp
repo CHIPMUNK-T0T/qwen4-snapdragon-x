@@ -112,7 +112,7 @@ private:
     // 読む
     const float * read_all(Job & j, Slot & s, Hold & cpu);
     const float * read(Job & j, State & st, int to, bool logits, Hold & cpu);
-    bool npu_is_better(int pos, int n);
+    bool npu_is_better(int n);
     void read_npu(Job & j, State & st, int n, Hold & cpu);
     void encode_images(Job & j, State & st);
     // 生成する
@@ -132,7 +132,6 @@ private:
     Marks marks_{};
     std::unique_ptr<Vision> vision_;
     Turn cpu_, npu_turn_;
-    std::atomic<int64_t> npu_due_{ 0 };   // NPU の計算用に、これから確保する分
     Clock::time_point dropped_{};   // モデルのファイルのページを最後に手放した時刻
     std::atomic<int64_t> npu_left_{ 0 };   // NPU が読んでいる会話と順番待ちの会話の、残りのトークン数
 

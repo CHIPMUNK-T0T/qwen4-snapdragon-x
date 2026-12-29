@@ -4,10 +4,10 @@
 #   step            1トークンずつの計算と、まとめ計算・検証の一致。文章と画像 (約1分)
 #   long            同じことを、QSA の選別が働く2,400トークンで (約3分)
 #   multi           まとめての生成が、1本ずつの出力と同じか (約2分)
-#   same <版>       全層の出力と logits が、前の版 (例: build/v13) と同じか (約30秒)
+#   same <版>       全層の出力と logits が、前の版 (例: build/geniex) と同じか (約30秒)
 #   cpu [試験...]   CPU だけのサーバーで test_api.py を流す。省くと全部 (約12分)
 #   npu [試験...]   NPU 構成のサーバーで流す。省くと全部 (約11分)
-#   handoff         NPU から受け取った状態が、全体のコピーと同じか。NPU が読む間の生成が、単独と同じか (約2分)
+#   handoff         NPU だけ、途中から再開、CPU の続きを NPU で読んだ会話が、CPU だけの会話と合うか。NPU が読む間の生成が、単独と同じか (約3分)
 #   deep [長さ] [間隔]  長い会話を1回で読み、その間も短い会話を続ける。省くと25万トークン、45秒ごと (約1時間)。結果は results/deep/
 #   stop            サーバーの二重起動と終了 (約20秒)
 #   speed <版>      生成の速さを、前の版と交互に測る (約3分。他の作業が無いときに)
@@ -49,10 +49,11 @@ long) turn; exact long $E/long.tok --check 1;;
 multi) turn; "$X" $M $E/p300.tok,$E/p512.tok,$P/ja1.tok,$P/code.tok -n 32 --multi 2,1 > $T/multi.txt 2>&1; n=$(grep -c 'same output' $T/multi.txt); [ "$n" = 10 ]; result $? "multi: $n of 10 the same as one by one";;
 same) turn; a=$T/old.dump; b=$T/new.dump; rm -f $a $b; dump() { $1/qwen4.exe $M $E/p300.tok --dump $2 --dump-from 280 --mtp 0 -n 2 > /dev/null 2>&1; }; dump "$1" $a && dump build/release $b && [ -s $a ] && cmp $a $b; result $? "layers and logits equal $1 ($(stat -c %s $a) bytes)"; rm -f $a $b;;
 cpu) serve cpu 8105 --npu off; [ $# = 0 ] && set -- basic http image combo json tools exact slots share mix agent team; api 8105 "$@";;
-npu) serve npu 8106; [ $# = 0 ] && set -- basic http image combo json tools share both long agent; api 8106 "$@"; $PY tools/api/policy.py 8106; r=$?; p=$(grep '^slot' results/api/npu.log | tail -4 | awk '{ printf "%d", !/ 0 of them on the NPU/ }'); [ $r = 0 ] && [ "$p" = 0110 ]; result $? "NPU reads 1,200 tokens, and 600 while another is written ($p)"; ! grep -i 'NPU failed' results/api/npu.log; result $? "no NPU failure";;
+npu) serve npu 8106; [ $# = 0 ] && set -- basic http image combo json tools share both long agent; api 8106 "$@"; $PY tools/api/policy.py 8106; r=$?; p=$(grep '^slot' results/api/npu.log | tail -4 | awk '{ printf "%d", !/ 0 of them on the NPU/ }'); [ $r = 0 ] && [ "$p" = 0110 ]; result $? "NPU reads 600 tokens, and 100 while another is written ($p)"; ! grep -i 'NPU failed' results/api/npu.log; result $? "no NPU failure";;
 deep) serve deep 8109; $PY tools/api/test_deep.py 8109 "$(go env GOROOT)/src" ${1:-250000} ${2:-45} deep${1:-250000} 2>&1 | tee $T/deep.txt; tail -1 $T/deep.txt | grep -q '^all passed'; result $? "deep ${1:-250000}"
-  set -- $(sed -n 's/.* kept, \([0-9]*\) read in [0-9.]* s, \([0-9]*\) of them on the NPU.*/\1 \2/p' results/api/deep.log | sort -n | tail -1); [ $((${2:-0} * 10)) -ge $((${1:-1} * 9)) ]; result $? "the NPU read ${2:-0} of the ${1:-0} tokens"; ! grep 'NPU failed\|no room for the NPU' results/api/deep.log; result $? "the NPU always had room";;
-handoff) turn; N="--npu third_party/geniex-v0.14.0/sdk/sdk-windows-arm64/lib/llama_cpp"; "$X" $M $E/p2048.tok $N --npu-check 1537 > $T/npu-check.txt 2>&1; result $? "state from the NPU: $(grep -c 'same\|: 0 bytes differ' $T/npu-check.txt) of 3 the same"; "$X" $M $E/p2048.tok $N --both 256 > $T/npu-both.txt 2>&1; result $? "$(grep '^alone' $T/npu-both.txt)";;
+  set -- $(sed -n 's/.* kept, \([0-9]*\) read in [0-9.]* s, \([0-9]*\) of them on the NPU.*/\1 \2/p' results/api/deep.log | sort -n | tail -1); [ $((${2:-0} * 10)) -ge $((${1:-1} * 9)) ]; result $? "the NPU read ${2:-0} of the ${1:-0} tokens"; ! grep 'NPU failed' results/api/deep.log; result $? "no NPU failure";;
+handoff) turn; tr -s ' \n' ' ' < $E/all.tok | cut -d' ' -f1-5400 > $T/edge.tok
+  "$X" $M $T/edge.tok --npu on --npu-check 5117 > $T/npu-check.txt 2>&1; result $? "$(tail -1 $T/npu-check.txt | cut -c1-150)"; "$X" $M $E/p2048.tok --npu on --both 256 > $T/npu-both.txt 2>&1; result $? "$(grep '^alone' $T/npu-both.txt)";;
 stop) turn; $PY tools/api/test_stop.py; result $? stop;;
 speed) turn; n=0; for x in "$1" build/release build/release "$1"; do n=$((n + 1)); $x/qwen4.exe $M $P/ja1.tok,$P/en1.tok,$P/code.tok -n 96 --mtp-bench 0,2 > $T/speed$n.txt 2> $T/speed$n.err; echo "== $x"; speeds $n; done;;
 *) sed -n 2,13p "$0"; exit 1;;

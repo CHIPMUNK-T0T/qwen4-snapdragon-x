@@ -7,10 +7,6 @@
 
 namespace qwen4 {
 
-static constexpr int NPU_BUSY_MIN = 2048;   // NPU が他の会話を読んでいるとき、これより短い入力は待たずに CPU で読む
-// これより長い会話では、DEEP_MIN 未満の追加は CPU のほうが速い (12.5万の後の1,301トークンが NPU 21.6 秒、CPU 12.3 秒)
-static constexpr int DEEP = 65536;
-static constexpr int DEEP_MIN = 4096;
 static constexpr int SHARE_MIN = 128;   // 出だしの写しを取る間隔の下限
 static constexpr size_t SHARE_MAX = 8, SHARE_BYTES = (size_t) 3 << 30, MARKS = 3;
 static constexpr double GB = 1 << 30;
@@ -18,8 +14,6 @@ static constexpr int GEN_ROOM = 4096;   // 返答のために空けておくト�
 static constexpr int64_t FIXED = 35 << 20;   // 長さによらない状態1つ分 (会話、控え、写しのどれも)
 static constexpr int64_t VISION = 600 << 20;   // 画像用の重み
 static constexpr int64_t SMALL = 256 << 20;   // これ以下で済む要求は、空きが足りなくても断らない
-// NPU で n トークン目まで読む間だけ使う分 (計算用と fp16 の KV)
-static constexpr int64_t npu_bytes(int n) { return ((int64_t) 2 << 30) + (int64_t) 25600 * n; }
 
 // ---- 順番 ----
 void Turn::take(const std::atomic<bool> * cancel) {
@@ -119,7 +113,7 @@ static int64_t goal(const Job & j) { return (int64_t) j.tok.size() + std::min(j.
 int64_t Conversations::held(const Slot & s) const { return s.st ? s.st->pos * token_bytes() + (int64_t) (s.marks.size() + 1) * FIXED : 0; }
 // 進行中の要求が、これから使う分
 int64_t Conversations::promised() const {
-    int64_t n = npu_due_;
+    int64_t n = 0;
     for (const Slot & s : slots_)
         if (s.by) n += std::max<int64_t>(0, goal(*s.by) - s.by->read) * token_bytes();
     return n;
@@ -332,11 +326,10 @@ void Conversations::encode_images(Job & j, State & st) {
     j.pixels.clear();
 }
 // pos の後の n トークンをどちらで読むか。単独なら速いほう。他の会話が生成中なら、少し遅くても NPU で読んで CPU を空ける。
-// NPU が使用中なら、待つ長さが自分の長さを超えないときだけ待つ (25万トークンを読み終えるのを待つと、1時間近くかかる)
-bool Conversations::npu_is_better(int pos, int n) {
-    if (npu_turn_.busy()) return n >= NPU_BUSY_MIN && npu_left_ <= n;
-    if (cpu_.wanted() || generating()) return n >= o_.npu_min / 4;
-    return n >= (pos >= DEEP ? std::max(DEEP_MIN, o_.npu_min) : o_.npu_min);
+// NPU が使用中なら、待つ長さが自分の長さを超えないときだけ待つ (NPU は CPU の約2倍の速さなので、それより待つなら CPU のほうが早く終わる)
+bool Conversations::npu_is_better(int n) {
+    if (npu_turn_.busy()) return n >= o_.npu_min && npu_left_ <= n;
+    return n >= (cpu_.wanted() || generating() ? o_.npu_min / 4 : o_.npu_min);
 }
 // 先頭から to トークンまで読む。CPU の番を持って呼び、持って戻る
 const float * Conversations::read(Job & j, State & st, int to, bool logits, Hold & cpu) {
@@ -349,7 +342,7 @@ const float * Conversations::read(Job & j, State & st, int to, bool logits, Hold
             if (j.cancel) throw Cancelled();
             // CPU で読み始めた後も、他の会話が始まるなどして NPU のほうがよくなれば、残りを渡す。残りが短いときと、待つことになるときは CPU のまま
             const int left = run.to - st.pos;
-            if (npu && (st.pos == start || (left >= o_.npu_min && !npu_turn_.busy())) && npu_is_better(st.pos, left)) {
+            if (npu && (st.pos == start || (left >= o_.npu_min && !npu_turn_.busy())) && npu_is_better(left)) {
                 npu = false;
                 read_npu(j, st, run.to, cpu);
                 continue;
@@ -380,27 +373,7 @@ void Conversations::read_npu(Job & j, State & st, int n, Hold & cpu) {
         cpu.give();
         {
             Hold npu(npu_turn_, &j.cancel);
-            struct Due {
-                std::atomic<int64_t> & v;
-                ~Due() { v = 0; }
-            } due{ npu_due_ };
-            const int64_t need = npu_bytes(n);
-            bool fits;
-            {
-                Hold c(cpu_);
-                fits = make_room(need, count) && free_memory().commit > need + keep_free();   // 読み直しが増えるほどは捨てない
-                if (fits) npu_due_ = need;
-            }
-            if (!fits) {
-                const FreeMemory f = free_memory();
-                fprintf(stderr, "no room for the NPU (%.1f GB needed, %.1f GB free, %.1f GB can be allocated), reading on the CPU\n", need / GB,
-                    f.physical / GB, f.commit / GB);
-                npu.give();
-                cpu.take();
-                return;
-            }
             const auto progress = [&](int at) {
-                npu_due_ = 0;   // 確保は終わった
                 if (j.cancel) throw Cancelled();
                 j.read = at;
                 left.set(n - at);

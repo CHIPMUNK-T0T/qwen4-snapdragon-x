@@ -133,35 +133,37 @@ static bool kv_room_test() {
         return (double) p.PrivateUsage / (1 << 20);
     };
     const double a = used();
+    constexpr size_t SIZE = (size_t) 2 * KV_SEG * 272;
+    KvSegments seg(1 << 18, SIZE, 1);
     KvCache K;
-    K.init(8, 2, 1 << 18);
+    K.init(8, seg.layer(0), 0);
     const double b = used();
-    K.room(0, 4096);
+    bool ok = seg.room(1) == KV_SEG;
     const double c = used();
-    for (int h = 0; h < 2; h++) memset(K.at(h, 0), 7, K.row * 4096);
-    K.room(4096, 8192);
-    bool ok = b - a < 1 && c - b > 2 && c - b < 3;
+    for (int h = 0; h < 2; h++) memset(K.at(h, 0), 7, K.row * KV_SEG);
+    KvSegments moved(std::move(seg));
+    ok &= moved.room(KV_SEG + 1) == 2 * KV_SEG && b - a < 1 && c - b > 2 && c - b < 3;
     for (int h = 0; h < 2; h++)
-        for (int i = 0; i < 8192; i++)
-            for (size_t j = 0; j < K.row; j++) ok &= K.at(h, i)[j] == (i < 4096 ? 7 : 0);
+        for (int i = 0; i < 2 * KV_SEG; i++)
+            for (size_t j = 0; j < K.row; j++) ok &= K.at(h, i)[j] == (i < KV_SEG ? 7 : 0);
     bool threw = false;
     try {
-        Lazy<uint8_t> x(1 << 16);
-        x.commit(0, 1 << 30);   // 取った番地の外
+        KvSegments(1, (size_t) 1 << 50, 1).room(1);
     } catch (const std::bad_alloc &) { threw = true; }
     ok &= threw;
-    printf("%s kv room: 256K rows take %.1f MB, 4,096 of them %.1f MB\n", ok ? "ok  " : "FAIL", b - a, c - b);
+    printf("%s kv room: 256K rows take %.1f MB, 5,120 of them %.1f MB\n", ok ? "ok  " : "FAIL", b - a, c - b);
     return ok;
 }
 // KV キャッシュの1ヘッド分の計算を、展開した値で素直に計算した結果と比べる
 static bool kv_test(int bits, int n) {
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
+    const size_t half = 2 * KV_SEG * kv_row_bytes(bits);
+    KvSegments seg(n + 3, 2 * half, 1);
+    seg.room(n + 3);
     KvCache K, V;
-    K.init(bits, 2, n + 3);
-    V.init(bits, 2, n + 3);
-    K.room(0, n + 3);
-    V.room(0, n + 3);
+    K.init(bits, seg.layer(0), 0);
+    V.init(bits, seg.layer(0), half);
     std::vector<float> k((size_t) n * KV_DIM), v(k.size());
     std::vector<int> cells(n);
     double eq = 0, sq = 0;

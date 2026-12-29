@@ -43,15 +43,22 @@ struct Layer {
     size_t expert_stride;
 };
 
+// 4トークンの塊ごとの検索キー [位置 / 4][128]。KV と同じ小分けの中にある
+struct BlockKeys {
+    static constexpr int PER = KV_SEG / POOL;   // 小分け1つの塊の数
+    size_t from = 0;
+    uint8_t * const * seg = nullptr;
+    float * at(int b) { return (float *) (seg[b / PER] + from) + (size_t) (b % PER) * IDX_DIM; }
+    const float * at(int b) const { return const_cast<BlockKeys *>(this)->at(b); }
+};
 // 会話1本分の状態。kv_bits は QSA の KV キャッシュの精度 (16 / 8 / 4)
 constexpr int IK_RING = 64;   // 平均する前の検索キーは、4トークンの塊が埋まるまでと、少し巻き戻す分だけあればよい
 struct State {
     explicit State(int n_ctx, int kv_bits = 8);
-    // 1トークン増えるごとに使うメモリ (KV と検索キー)。番地は n_ctx 分を取り、メモリは room で伸ばした分だけ減る
+    // 1トークン増えるごとに使うメモリ (KV と検索キー)。メモリは room で伸ばした分だけ減る
     static constexpr size_t token_bytes(int kv_bits) { return (KV_HEADS * 2 * kv_row_bytes(kv_bits) + IDX_DIM * 4 / POOL) * (N_LAYER / 4 + 1); }
-    // 位置 n の手前まで書けるようにする (ROOM トークン刻み)。足りなければ bad_alloc で、会話は元のまま
-    static constexpr int ROOM = 4096;
-    void room(int n);
+    // 位置 n の手前まで書けるようにする (KV_SEG トークン刻み)。足りなければ bad_alloc で、会話は元のまま
+    void room(int n) { have = std::max(have, kv.room(n)); }
     int n_ctx, pos = 0, have = 0;   // have: 書ける長さ
     std::vector<int32_t> tokens;
     std::vector<Image> images;   // 位置の順。これから読む分も、prefill の前に入れておく (tokens には <|image_pad|> が並ぶ)
@@ -65,10 +72,12 @@ struct State {
     // DeltaNet: 状態 [GDN_V][128][128] (fp16 のまま計算する) と、畳み込み入力の履歴 [位置 % CONV_RING][GDN_CH]
     std::vector<float16_t> s[N_LAYER];
     std::vector<float> conv[N_LAYER];
-    // QSA: KV と、検索キー (生) [位置 % IK_RING][128]、4トークンごとの平均 [位置 / 4][128]
+    // QSA: KV と、検索キー (生) [位置 % IK_RING][128]、4トークンごとの平均。
+    // 1層・小分け1つの中は { K、V、平均した検索キー }。NPU も同じ並びで読み書きする (src/htp/layout.h)
+    KvSegments kv;
     KvCache k[N_LAYER + 1], v[N_LAYER + 1];
     std::vector<float> ik[N_LAYER + 1];
-    Lazy<float> ip[N_LAYER + 1];
+    BlockKeys ip[N_LAYER + 1];
     // N-gram の畳み込み履歴 [位置 % PLE_RING][HCD]
     std::vector<float> ple;
     // 検証 (verify) は s を書き換えず、更新の材料 (減衰 - 1、書き込む値 e、鍵 k) だけを残す。受理した先頭 pending 個は、次の計算のついでに s へ反映する
@@ -109,7 +118,7 @@ struct Prefix {
 using Tap = std::function<void(const char *, int, const float *, int)>;
 
 class Npu;
-struct KvRows;
+struct NpuInput;
 class Model {
 public:
     // shared を渡すと、本体の層の 4bit と 8bit の重みは自分では持たず、NPU 用のメモリ (Q4_T / Q8_T の並び) を直接読む
@@ -124,21 +133,14 @@ public:
     const float * prefill(State & st, const int32_t * tok, int n, int batch, bool want_logits = true);
 
     // ---- 読む (NPU。handoff.cpp) ----
-    // 会話の続きの count トークンを NPU で計算し、KV は512トークンごとに直接受け取る。通常はこれだけを使う
+    // 会話の続きの count トークン (文章だけ) を NPU で計算する。KV は会話のメモリに NPU が直接書く。KV が 8bit のときだけ使える
+    //   hidden: 末尾 Npu::HIDDEN_MAX トークン分の最終層の残差 [個数][HCD] も返す (warm_mtp に渡す)
     //   progress: 読み終えた位置を知らせる。例外を投げれば中止でき、st は元のまま残る
     //   cpu: 作業領域とスレッドを使う部分と、st.pos と st.tokens の更新を、これを通して呼ぶ。CPU で別の会話を生成している間は、その合間に実行すること。残りの部分は同時に動いてよい
     void read_npu(State & st, Npu & npu, const int32_t * add, int count, std::vector<float> * hidden = nullptr, const std::function<void(int)> & progress = {},
         const std::function<void(const std::function<void()> &)> & cpu = {});
     // 他で計算した本体の残差 h [m][HCD] (位置 st.pos-m から st.pos-1 まで) を使い、MTP 層のキャッシュを作る。その直前まで有効なキャッシュがあれば続ける
     void warm_mtp(State & st, const float * h, int m, const std::function<void()> & pause = {});
-    // llama.cpp の形式との変換。[a, b) の KV だけ、a == b なら DeltaNet の状態だけ、引数なしなら全体を書き出す
-    std::vector<uint8_t> export_llama(State & st, int a, int b);
-    std::vector<uint8_t> export_llama(State & st);
-    // 書き出された状態を読み込む。tok は同じ入力の先頭 (照合に使う)。st が途中まで進んでいるときは、その続きの位置だけを書き込む
-    void import_llama(State & st, const uint8_t * data, size_t size, const int32_t * tok, int n_tok);
-    // read_npu の部品。どちらも st.pos と st.tokens は変えない
-    void take_rows(State & st, const KvRows & r, int n) const;
-    void finish_llama(State & st, const std::vector<uint8_t> & s, const int32_t * tok, int n);
 
     // ---- 生成する (mtp.cpp) ----
     struct SpecStats {
@@ -179,6 +181,10 @@ public:
     const float * draft_hidden() const { return mh_.data(); }   // 直前の mtp の最後のトークンの残差 [HCD]
     void embedding(int32_t token, float * x) const { decode_row(embd_.type, embd_.data + row_bytes(embd_.type, D) * token, x, D); }
     void embed(const State & st, int i, int32_t token, float * x) const;   // 列 i の入力の埋め込み。画像の中なら画像の埋め込み
+    const float * logits(const float * res, int T) {
+        bsize(T);
+        return bhead(head_, res, T);
+    }   // 最後の層の残差 [T (SPEC_MAX まで)][HCD] から
     Pool & pool() { return pool_; }
     Tap tap;
     Prof prof;
@@ -209,7 +215,9 @@ private:
     void hc_down(const Hc & h, int T, const View & v, float * lo);   // down が NPU 用の並びのとき
     void hc_mix(const Hc & h, const float * res, float * out, float * inject);
     // step とまとめ計算の共通部分
-    void ngram(const State & st, int pos, float * emb) const;   // 位置 pos までの語の並びで表を引く。emb [PLE_HEADS][PLE_DIM]
+    void ngram_rows(const int32_t * tok, int pos, const uint8_t ** rows) const;   // 位置 pos までの語の並びで引く、表の行 [PLE_HEADS]
+    void ngram(const int32_t * tok, int pos, float * emb) const;   // 引いた値 [PLE_HEADS][PLE_DIM]
+    void npu_input(const State & st, const int32_t * tok, int P, int T, const NpuInput & in) const;   // handoff.cpp
     void ple_gate(
         int s, const float * res, const float * val, float * key, float * now) const;   // 残差1本分。key に、強さを掛けた val を上書きする。now: 畳み込みの入力
     void put_kv(State & st, int il, int pos, const Pos & at, float * k, const float * v) const;

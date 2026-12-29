@@ -2,7 +2,7 @@
 
 Surface Laptop 7(Snapdragon X Elite X1E80100、メモリ 64GB、Windows 11 ARM64)専用に書いた、`Qwen4-35B-A3B` の推論エンジンと OpenAI 互換サーバーです。他のモデルや PC に合わせる作りにはしていません。
 
-- 長い入力は NPU(Hexagon)で読み、生成は CPU 8 スレッドで行います。重みは NPU と CPU で共有し、二重に持ちません。
+- 長い入力は NPU(Hexagon)で読み、生成は CPU 8 スレッドで行います。重みも KV キャッシュも NPU と CPU で共有し、二重に持ちません。NPU の計算部品(HVX / HMX)も自作で、llama.cpp や ggml は使っていません。
 - 先読み(MTP)を使います。出力は、先読みなしの greedy と完全に同じです。
 - KV キャッシュは 16 / 8 / 4 bit から選べます(既定は 8)。
 - サーバーは会話を 4 本まで、1 本 256K トークンまで保持します。画像の入力、ツール呼び出し、構造化出力(JSON Schema)に対応しています。
@@ -15,7 +15,7 @@ AC 電源、KV 8 bit、先読み 2 個での実測です。
 |---|---|
 | 生成(短い会話) | 日本語 32〜41、英語・コード 38〜61 tok/s |
 | 4 本同時の生成 | 合計 約 80 tok/s |
-| NPU の読み込み | 2K で約 220、12.5 万の位置で 76、25 万で 50 tok/s |
+| NPU の読み込み | 2K で約 420、12.5 万の位置で約 200、25 万で約 150 tok/s |
 
 測り方と、llama.cpp との比較は `docs/baseline.md` と `docs/engine.md` にあります。
 
@@ -31,7 +31,7 @@ AC 電源、KV 8 bit、先読み 2 個での実測です。
 | `qwen4-mtp/mtp-Qwen4-35B-A3B-Q4_0.gguf` | 同上 |
 | `qwen4-mmproj/mmproj-Qwen4-35B-A3B-Q8_0.gguf`(画像を使うとき) | 同上 |
 
-- NPU を使うとき: [Qualcomm GenieX](https://github.com/qualcomm/GenieX) v0.14.0 の Windows ARM64 用 SDK。このリポジトリには入っていません。`third_party/geniex-v0.14.0/sdk/sdk-windows-arm64/` に展開します。中の `libggml-htp-v73.so` と `.cat` は署名済みなので、書き換えたり動かしたりしないでください。無ければ CPU だけで動きます。
+- NPU を使うとき: Hexagon SDK 6.7.0.0 を `third_party/hexagon-sdk/` に展開します(入手先は `docs/npu.md`)。エンジンのビルドにも、この SDK のヘッダーが要ります。NPU 側のカーネルは自作なので、自分の鍵で署名し、Secure Boot を切ってテスト署名モードにする必要があります。手順と注意は `docs/npu.md` にあります。使えないときは CPU だけで動きます。
 
 `mixA3` は、毎回読む重みの量子化だけを変えたモデルです。作り方は `docs/baseline.md` の「量子化配分の比較」にあります。
 
