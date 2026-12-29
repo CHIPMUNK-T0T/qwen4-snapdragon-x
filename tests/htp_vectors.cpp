@@ -3,6 +3,7 @@
 // 行 i の入力には、ファイルの行 i % 種類 を使う (2巡目からは少し揺らす)。種類を少なくすると、1つの Expert に多くのトークンが集まる
 // 正解は倍精度で計算する。Expert は e0 から e1-1 までと共有 Expert だけを足す。比べるために、今の CPU のカーネル (入力を 8bit にする) の値も入れる
 #include "htp_vectors.hpp"
+#include <thread>
 int main(int argc, char ** argv) {
     if (argc != 9) return 1;
     using namespace qwen4;
@@ -59,11 +60,19 @@ int main(int argc, char ** argv) {
     const int32_t head[4] = { 0, T, e0, e1 };
     fwrite(head, 4, 4, f);
     put(x), put(bf), fwrite(sg, 4, D, f), put(used);
-    for (int e = -1; e < N_EXPERT; e++) {   // -1: 共有 Expert
-        if (e >= 0 && !used[e]) continue;
+    struct Part {   // Expert 1個分の結果
+        Bytes q;
+        std::vector<int> t;
+        std::vector<double> y;
+        std::vector<float> c;
+    };
+    std::vector<int> list{ -1 };   // -1: 共有 Expert
+    for (int e = 0; e < N_EXPERT; e++)
+        if (used[e]) list.push_back(e);
+    auto run = [&](int e, Part & o) {
         const Weights a[3] = { open(e < 0 ? *sh[0] : *ex[0], std::max(e, 0)), open(e < 0 ? *sh[1] : *ex[1], std::max(e, 0)),
             open(e < 0 ? *sh[2] : *ex[2], std::max(e, 0)) };
-        for (auto & m : a) put(m.q);
+        for (auto & m : a) o.q.insert(o.q.end(), m.q.begin(), m.q.end());
         for (int t = 0; t < T; t++) {
             int i = N_USED;
             if (e >= 0)
@@ -76,7 +85,20 @@ int main(int argc, char ** argv) {
             std::vector<float> gc = mul_cpu(a[0], &x[(size_t) t * D]), uc = mul_cpu(a[1], &x[(size_t) t * D]);
             glu(gc.data(), uc.data(), FF);
             const std::vector<float> yc = mul_cpu(a[2], gc.data());
-            for (int j = 0; j < D; j++) yd[t][j] += c * y[j], cpu[(size_t) t * D + j] += (float) c * yc[j];
+            o.t.push_back(t);
+            for (int j = 0; j < D; j++) o.y.push_back(c * y[j]), o.c.push_back((float) c * yc[j]);
+        }
+    };
+    constexpr size_t N = 8;
+    for (size_t at = 0; at < list.size(); at += N) {   // N 個ずつ並べて計算し、番号の順に足して書く
+        const size_t n = std::min(N, list.size() - at);
+        std::vector<Part> o(n);
+        std::vector<std::thread> th;
+        for (size_t i = 0; i < n; i++) th.emplace_back([&, i] { run(list[at + i], o[i]); });
+        for (auto & h : th) h.join();
+        for (const Part & p : o) {
+            put(p.q);
+            for (size_t i = 0; i < p.t.size() * D; i++) yd[p.t[i / D]][i % D] += p.y[i], cpu[(size_t) p.t[i / D] * D + i % D] += p.c[i];
         }
     }
     for (int t = 0; t < T; t++) std::copy(yd[t].begin(), yd[t].end(), &want[(size_t) t * D]);

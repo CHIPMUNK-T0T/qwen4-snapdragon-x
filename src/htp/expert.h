@@ -1,7 +1,7 @@
 // NPU の Expert: y += 重み * down(silu(gate(x)) * up(x))
 // 途中の値は fp16 のタイルのまま渡す。HMX の出力のタイルは、次の行列積の入力のタイルと同じ並び
 #pragma once
-#include "matmul.h"
+#include "team.h"
 
 // h(a) = a * sigmoid(-a) の近似。a を 0.5 ごとに区切り、番号 i = round(2a) と残り t = 2a - i から、c0 + t * (c1 + t * c2)
 static const uint16_t silu_coef[3][32] = {
@@ -49,41 +49,90 @@ typedef struct {
     const uint8_t *gate, *up, *down;
     int n, ff, wide;   // 入力 (= 出力) と中間の次元。wide: 0 なら Q4_T、1 なら Q8_T
 } Expert;
-static inline void open_strip(const uint8_t * w, int wide, int strip, int k, uint8_t * dst) {   // 出力 32個分 (k タイル) の重み
-    if (wide) q8t_to_tiles(w + (size_t) strip * k * Q8T_BYTES, dst, k);
-    else q4t_to_tiles(w + (size_t) strip * k * Q4T_BYTES, dst, k);
-}
 // 続きの bytes バイトを L2 に先に頼んでおく (待たない)。次に使う 40KB を頼むと、重みを開く速さが約10倍になる。80KB 以上先だと、4スレッドでは L2 からあふれて遅くなる。
 // CPU と共有していない番地を頼むと、NPU 側のプログラムごと落ちる (2026-12-29)
 static inline void fetch(const uint8_t * p, int bytes) { Q6_l2fetch_AP((void *) p, (uint64_t) 128 << 32 | 128u << 16 | (unsigned) bytes / 128); }
 static inline int groups_of(int T) { return (T + 31) / 32; }
-// expert が作業に使うタイルの数
-static inline int expert_tiles(int n, int ff, int T) { return n / 32 + groups_of(T) * (2 * ff / 32 + 2); }
-// act: T トークンの入力のタイル (32トークンごとに n/32 個)、at: 足し込む先の行の番号、w: トークンごとの重み
-// 重みを開くのは重いので、開いた 32列分で全トークンを計算してから次へ進む
-static inline void expert(const Expert * e, const uint8_t * act, const int16_t * at, const hf * w, int T, hf * y, uint8_t * vtcm, const SiluTable * silu) {
-    const int kn = e->n / 32, kf = e->ff / 32, G = groups_of(T);
-    uint8_t *wgt = vtcm, *g = wgt + kn * HTP_TILE, *u = g + G * kf * HTP_TILE, *out = u + G * kf * HTP_TILE;
-    const int tile = e->wide ? Q8T_BYTES : Q4T_BYTES, in = kn * tile, back = kf * tile, far = kn / kf;   // far 本の down が、gate や up の1本と同じ大きさ
-    fetch(e->gate, in);
-    fetch(e->up, in);
-    for (int s = 0; s < kf; s++) {
-        if (s + 1 < kf) {
-            fetch(e->gate + (s + 1) * in, in);
-            fetch(e->up + (s + 1) * in, in);
-        } else fetch(e->down, far * back);
-        open_strip(e->gate, e->wide, s, kn, wgt);
-        for (int i = 0; i < G; i++) hmx_mul(act + i * kn * HTP_TILE, wgt, kn, g + (i * kf + s) * HTP_TILE);
-        open_strip(e->up, e->wide, s, kn, wgt);
-        for (int i = 0; i < G; i++) hmx_mul(act + i * kn * HTP_TILE, wgt, kn, u + (i * kf + s) * HTP_TILE);
+
+// Expert 1個を、最大 PIECE_T トークンで計算する仕事。重みを 64タイルずつ、メモリの並びの順に 48 に切る: gate 16、up 16、down 16 (32列の帯を4本ずつ)
+enum {
+    PART_IN = 32,
+    PARTS = 48,
+    PIECE_T = 128,
+    PART_TILES = 64,
+    KD = 64,
+    KF = 16,
+    ACT_TILES = KD + 2,
+    MID_TILES = KF + 1
+};   // ACT、MID: 入力と、その 32個ずつの合計のタイル
+typedef struct {
+    Expert e;
+    int from;   // 入力のタイルが始まる所 (32トークンの組の番号)
+    const int16_t * at;   // 足し込む先の行
+    const hf * w;   // トークンごとの重み
+    int T;
+} Piece;
+static inline int part_bytes(const Piece * p) { return PART_TILES * (p->e.wide ? Q8T_BYTES : Q4T_BYTES); }
+static inline const uint8_t * part_weight(const Piece * p, int k) {
+    const size_t size = part_bytes(p);
+    return k < 16 ? p->e.gate + k * size : k < PART_IN ? p->e.up + (k - 16) * size : p->e.down + (k - PART_IN) * size;
+}
+// 32列分の重み n タイルを開く。戻り値: 行列積に使うタイルの数 (4bit は、下駄の分が増える)
+static inline int open_strip(const uint8_t * w, int wide, int n, uint8_t * dst) {
+    if (wide) return q8t_to_tiles(w, dst, n), n;
+    return q4t_scaled(w, dst, n), n + (n + 31) / 32;
+}
+// 途中の値 gu の並び: gate [32トークンの組][MID_TILES]、up [組][KF]
+static inline uint8_t * mid_up(uint8_t * gu, int G) { return gu + G * MID_TILES * HTP_TILE; }
+typedef struct {   // 1層の計算で、全スレッドが使うもの
+    uint8_t *act, *mid[2], *ones;   // mid: 途中の値の置き場所。仕事ごとに交互に使う、ones: sum_weights
+    hf * y;
+    const SiluTable * silu;
+    const Piece * piece;
+    int pair[2][16], strips[2];   // 置き場所ごとに、gate と up が済んだ数と、SiLU まで済んだ帯の数
+} Shared;
+// 帯 s->k の gate と up のうち、後に済んだ方が SiLU をする。最後の帯を済ませたら、続けて 32個ずつの合計を頼む
+static inline void then_glu(Slot * s, Team * t) {
+    Shared * h = s->h;
+    const Piece * p = s->p;
+    const int m = (p - h->piece) & 1, b = s->k, G = groups_of(p->T);
+    uint8_t * gu = h->mid[m];
+    if (__atomic_add_fetch(&h->pair[m][b], 1, __ATOMIC_ACQ_REL) < 2) return;
+    h->pair[m][b] = 0;
+    for (int i = 0; i < G; i++) glu_tiles(gu + (i * MID_TILES + b) * HTP_TILE, mid_up(gu, G) + (i * KF + b) * HTP_TILE, 1, h->silu);
+    if (__atomic_add_fetch(&h->strips[m], 1, __ATOMIC_ACQ_REL) < KF) return;
+    h->strips[m] = 0;
+    s->mul = (Mul) { gu, h->ones, gu + KF * HTP_TILE, KF, MID_TILES, G, 1, MID_TILES };
+    slot_post(t, s);
+}
+static inline void then_add(Slot * s, Team * t) {   // 結果を、重みを掛けて出力の行に足す
+    const Shared * h = s->h;
+    const Piece * p = s->p;
+    for (int i = 0; i < s->mul.G; i++)
+        scatter_tiles(s->mul.out + i * 2 * HTP_TILE, p->at + i * 32, p->w + i * 32, min_i(32, p->T - i * 32), h->y + s->k * 32, p->e.n);
+}
+// w: 重み (4bit は VTCM に届いたもの)、wgt: このスレッドの枠 (SLOTS * SLOT_TILES タイル)
+// down の仕事は、書き込む列が互いに重ならない。何本のスレッドで分けても、足す順は同じ
+static inline void part_run(const Piece * p, int k, const uint8_t * w, Shared * h, uint8_t * wgt, Team * team, int id) {
+    const int G = groups_of(p->T), wide = p->e.wide;
+    uint8_t * gu = h->mid[(p - h->piece) & 1];
+    if (k < PART_IN) {
+        uint8_t *d = wgt, *out = k < 16 ? gu + k * HTP_TILE : mid_up(gu, G) + (k - 16) * HTP_TILE;
+        Slot * s = slot_next(team, id, &d);
+        const int n = open_strip(w, wide, KD, d);
+        s->mul = (Mul) { h->act + p->from * ACT_TILES * HTP_TILE, d, out, n, ACT_TILES, G, 1, k < 16 ? MID_TILES : KF };
+        s->then = then_glu, s->h = h, s->p = p, s->k = k % 16;
+        slot_post(team, s);
+        return;
     }
-    glu_tiles(g, u, G * kf, silu);
-    for (int s = 0; s < kn; s += 2) {
-        if (s + far + 2 <= kn) fetch(e->down + (s + far) * back, 2 * back);
-        for (int k = 0; k < 2; k++) {
-            open_strip(e->down, e->wide, s + k, kf, wgt);
-            for (int i = 0; i < G; i++) hmx_mul(g + i * kf * HTP_TILE, wgt, kf, out + (i * 2 + k) * HTP_TILE);
-        }
-        for (int i = 0; i < G; i++) scatter_tiles(out + i * 2 * HTP_TILE, at + i * 32, w + i * 32, min_i(32, T - i * 32), y + s * 32, e->n);
+    for (int b = 0; b < 4; b += 2) {
+        uint8_t * d = wgt;
+        Slot * s = slot_next(team, id, &d);
+        const size_t band = KF * (wide ? Q8T_BYTES : Q4T_BYTES);
+        const int n = open_strip(w + b * band, wide, KF, d);
+        open_strip(w + (b + 1) * band, wide, KF, d + n * HTP_TILE);
+        s->mul = (Mul) { gu, d, d + 2 * n * HTP_TILE, n, MID_TILES, G, 2, 2 };   // 結果は、枠の中の重みの後ろに書く
+        s->then = then_add, s->h = h, s->p = p, s->k = (k - PART_IN) * 4 + b;
+        slot_post(team, s);
     }
 }

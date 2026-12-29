@@ -1,7 +1,7 @@
 // NPU (Hexagon v73) の行列積。重みは CPU と同じ並び (src/pack.hpp の Q4_T と Q8_T、振り分け用の BF16) をそのまま読む。
 // 計算の単位は 32x32 の fp16 のタイル (2048バイト)。2行ずつを組にして、列ごとに交互に並べる。
 //   入力のタイル: 行 = トークン、列 = 入力の番号。重みのタイル: 行 = 入力の番号、列 = 出力の番号
-// HVX の小数は qfloat の命令だけを使う (IEEE 形式の演算の命令は、実機にあるかを確かめていない)
+// HVX の小数は qfloat の命令だけを使う (IEEE 形式の演算の命令は、この実機ではエラーなしで 0 を返す)
 #pragma once
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
@@ -44,6 +44,32 @@ static inline void q4t_to_tiles(const uint8_t * src, uint8_t * dst, int n) {
             }
         }
     }
+}
+// 同じものから下駄を除き、4bit * 倍率 だけを開く。下駄は、n / 32 タイル (n が 16 なら 1) にまとめて後ろに置く。
+// 入力の後ろに 32個ずつの合計 (sum_weights との積) を足しておけば、同じ行列積の中で下駄の分も足される。足し算と、混んでいる演算器の仕事が減り、2倍以上速い。
+// src と dst は VTCM の中で、src は 128 の倍数から。n は偶数
+#define Q4T_HALF(o, x, scale)                                                   \
+    {                                                                           \
+        const HVX_VectorPair q = Q6_Wh_vlut16_VbVhR_nomatch(x, table, 0);       \
+        (o)[0] = mul_hf(Q6_Vh_vshuffe_VhVh(Q6_V_hi_W(q), Q6_V_lo_W(q)), scale); \
+        (o)[1] = mul_hf(Q6_Vh_vshuffo_VhVh(Q6_V_hi_W(q), Q6_V_lo_W(q)), scale); \
+    }
+static inline void q4t_scaled(const uint8_t * restrict src, uint8_t * restrict dst, int n) {
+    const HVX_Vector table = *(const HVX_Vector *) q4_table;
+    const HVX_Vector * s = (const HVX_Vector *) src;
+    HVX_Vector * restrict o = (HVX_Vector *) dst, * restrict last = (HVX_Vector *) (dst + n * HTP_TILE);
+    for (int t = 0; t < n; t += 2, s += 10, o += 32) {
+        const HVX_Vector a = Q6_Vh_vshuffe_VhVh(s[4], s[4]), b = Q6_Vh_vshuffe_VhVh(s[9], s[9]);
+        *last++ = Q6_Vh_vshuffo_VhVh(s[9], s[4]);
+#pragma unroll
+        for (int p = 0; p < 4; p++) {   // 2タイルを同時に進めて、演算の待ち時間を埋める
+            Q4T_HALF(o + p * 4, s[p], a)
+            Q4T_HALF(o + p * 4 + 2, Q6_Vub_vlsr_VubR(s[p], 4), a)
+            Q4T_HALF(o + 16 + p * 4, s[5 + p], b)
+            Q4T_HALF(o + 16 + p * 4 + 2, Q6_Vub_vlsr_VubR(s[5 + p], 4), b)
+        }
+    }
+    for (int t = n; t % 32; t += 2) *last++ = Q6_V_vzero();
 }
 // Q8_T の n タイル。値 = 8bit * 倍率
 static inline void q8t_to_tiles(const uint8_t * src, uint8_t * dst, int n) {
@@ -126,6 +152,14 @@ static inline void scatter_tiles(const uint8_t * tiles, const int16_t * at, cons
 static inline void hmx_unit_scale(uint8_t * p) {
     ((HVX_Vector *) p)[0] = Q6_V_vsplat_R(0x3c00);
     ((HVX_Vector *) p)[1] = Q6_V_vzero();
+}
+// 入力の 32個ずつの合計を、行列積で作るための重み 32タイル: タイル t は、列 t だけが 1
+static inline void sum_weights(uint8_t * p) {
+    for (int t = 0; t < 32; t++) {
+        const HVX_Vector v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(4), Q6_V_vsplat_R(0x3c003c00), Q6_V_vzero());
+        const HVX_Vector at = Q6_V_vror_VR(v, 128 - 4 * t);
+        for (int i = 0; i < 16; i++) ((HVX_Vector *) (p + t * HTP_TILE))[i] = at;
+    }
 }
 // 入力 [32 x 32n] と重み [32n x 32] の積を、出力のタイル1つに書く。どれも VTCM の中
 static inline void hmx_mul(const uint8_t * act, const uint8_t * wgt, int n, uint8_t * out) {

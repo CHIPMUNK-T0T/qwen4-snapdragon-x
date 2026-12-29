@@ -6,13 +6,13 @@
 
 // data: 重みに見立てる n バイト (メモリ全体から順に読む)。HMX を使う種類は、HMX を確保したスレッドで呼ぶ
 static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t * vtcm) {
-    enum { KD = 64, KF = 16, M4 = KD * KF * Q4T_BYTES };
+    enum { KD = 64, KF = 16 };
     uint8_t *unit = vtcm, *a = unit + HTP_TILE, *b = a + KD * HTP_TILE, *c = b + KD * HTP_TILE;
     int64_t done = 0;
     size_t at = 0;
     const int wide = what == W_OPEN8;
     const size_t strip = KD * (wide ? Q8T_BYTES : Q4T_BYTES);
-    if (n < 3 * M4) return -1;
+    if (n < 3 * strip) return -1;
     if (what == W_HMX_FP16 || what == W_HMX_INT8 || what >= W_DELTA_CORE) {
         hmx_unit_scale(unit);
         Q6_bias_mxmem2_A(unit);
@@ -25,12 +25,13 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
         case W_OPEN4:
         case W_OPEN8:
             fetch(data + at + strip, (int) strip);
-            open_strip(data + at, wide, 0, KD, b);
+            if (wide) q8t_to_tiles(data + at, b, KD);
+            else q4t_to_tiles(data + at, b, KD);
             at = at + 3 * strip <= n ? at + strip : 0;   // 先読みも範囲の中に収める
             done += KD;
             break;
         case W_OPEN4_NEAR:   // 同じ重みをくり返し開く (L2 に載った状態)
-            open_strip(data, 0, 0, KD, b);
+            q4t_to_tiles(data, b, KD);
             done += KD;
             break;
         case W_HMX_FP16:   // 32トークン x 2048 x 32
@@ -89,14 +90,6 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
             free(state), free(hist), free(y);
             done += DELTA_T;
             break;
-        }
-        default: {   // Expert 1個分を1スレッドで。重みは毎回違う場所から読む
-            const int T = 16 << (what - W_EXPERT16), G = groups_of(T);
-            const Expert e = { data + at, data + at + M4, data + at + 2 * M4, 2048, 512, 0 };
-            uint8_t *y = a + G * KD * HTP_TILE, *tmp = y + T * 4096;
-            expert(&e, a, at_row, w, T, (hf *) y, tmp, &silu);
-            at = at + 6 * M4 <= n ? at + 3 * M4 : 0;
-            done += (int64_t) T * 3 * 1024;
         }
         }
     (void) *(volatile uint8_t *) c;

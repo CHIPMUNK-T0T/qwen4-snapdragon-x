@@ -1,5 +1,6 @@
 // NPU 側。自作カーネルを、実機で照合し、速さを測る
 #include "HAP_compute_res.h"
+#include "HAP_mem.h"
 #include "HAP_perf.h"
 #include "HAP_power.h"
 #include "htp_check.h"
@@ -16,7 +17,8 @@ static void note(Ctx * c, const char * what, int r) {
     const size_t n = strlen(c->text);
     snprintf(c->text + n, sizeof c->text - n, "%s %s\n", r ? "FAIL" : "ok  ", what);
 }
-static int power(Ctx * c, int on) {
+static const HAP_dcvs_voltage_corner_t corners[] = { HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_VCORNER_TURBO };
+static int power(Ctx * c, int on, HAP_dcvs_voltage_corner_t v) {
     HAP_power_request_t q;
     memset(&q, 0, sizeof q);
     q.type = HAP_power_set_apptype;
@@ -29,7 +31,6 @@ static int power(Ctx * c, int on) {
     q.dcvs_v3.dcvs_enable = !on;
     q.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
     q.dcvs_v3.latency = on ? 100 : 65535;
-    const HAP_dcvs_voltage_corner_t v = on ? HAP_DCVS_VCORNER_TURBO : HAP_DCVS_VCORNER_DISABLE;
     q.dcvs_v3.core_params.min_corner = q.dcvs_v3.core_params.max_corner = q.dcvs_v3.core_params.target_corner = v;
     q.dcvs_v3.bus_params.min_corner = q.dcvs_v3.bus_params.max_corner = q.dcvs_v3.bus_params.target_corner = v;
     r |= HAP_power_set(c, &q);
@@ -48,7 +49,7 @@ static int power(Ctx * c, int on) {
 AEEResult q4npu_open(const char * uri, remote_handle64 * h) {
     Ctx * c = calloc(1, sizeof *c);
     if (!c) return -1;
-    power(c, 1);
+    power(c, 1, HAP_DCVS_VCORNER_TURBO);
     compute_res_attr_t a;
     int r = HAP_compute_res_attr_init(&a) || HAP_compute_res_attr_set_vtcm_param_v2(&a, VTCM, VTCM, VTCM) || HAP_compute_res_attr_set_hmx_param(&a, 1);
     if (!r) c->res = HAP_compute_res_acquire(&a, 1000000);
@@ -60,7 +61,7 @@ AEEResult q4npu_open(const char * uri, remote_handle64 * h) {
 AEEResult q4npu_close(remote_handle64 h) {
     Ctx * c = (Ctx *) (uintptr_t) h;
     if (c->res) HAP_compute_res_release(c->res);
-    power(c, 0);
+    power(c, 0, HAP_DCVS_VCORNER_DISABLE);
     free(c);
     return 0;
 }
@@ -72,17 +73,43 @@ AEEResult q4npu_info(remote_handle64 h, char * text, int n) {
 // 呼び出しのスレッドはスタックが小さいので、自分のスレッドで計算する。HMX は1本目だけが使う
 typedef struct {
     Ctx * c;
-    int kind, id, what, reps, r;   // kind 0: 照合、1: 仕事
+    int kind, id, what, reps, r;   // kind 0: 照合、1: 仕事、2: MoE 1層分
     const uint8_t * data;
     size_t n;
     char * text;
     size_t cap;
     int64_t done;
+    const MoeFile * moe;
+    const hf * x;
+    hf * y;
+    Team * team;
 } Job;
+static MoeWork moe_work;
 static void run(void * p) {
     Job * j = p;
     const int hmx = j->id == 0;
     j->r = -1;
+    if (j->kind == 2) {   // 最後の1本が HMX の専用
+        if (j->id == j->team->n) {
+            j->r = HAP_compute_res_hmx_lock(j->c->res);
+            if (!j->r) {
+                Q6_bias_mxmem2_A(j->c->vtcm);
+                __atomic_store_n(&j->team->served, 1, __ATOMIC_RELEASE);
+                hmx_serve(j->team);
+                HAP_compute_res_hmx_unlock(j->c->res);
+            } else __atomic_store_n(&j->team->served, -1, __ATOMIC_RELEASE);
+        } else {
+            int s;
+            while (!(s = __atomic_load_n(&j->team->served, __ATOMIC_ACQUIRE))) nap();
+            const SiluTable silu = silu_table();
+            const MoeFile * f = j->moe;
+            for (int i = 0; s > 0 && i < j->reps; i++) moe_net(&f->m, j->x, f->T, f->e0, f->e1, j->y, j->c->vtcm + HTP_TILE, &moe_work, &silu, j->team, j->id);
+            if (s > 0) meet(j->team, j->id);
+            __atomic_store_n(&j->team->quit, 1, __ATOMIC_RELEASE);
+            j->r = s > 0 ? 0 : -1;
+        }
+        qurt_thread_exit(0);
+    }
     if (!hmx || !HAP_compute_res_hmx_lock(j->c->res)) {
         if (j->kind == 0) j->r = htp_check(j->data, j->n, j->c->vtcm, j->text, j->cap);
         else {
@@ -97,8 +124,8 @@ static void run(void * p) {
 }
 static int start(Job * j, int n) {
     enum { STACK = 128 << 10 };
-    qurt_thread_t t[4];
-    void * stack[4] = { 0 };
+    qurt_thread_t t[TEAM_MAX + 1];
+    void * stack[TEAM_MAX + 1] = { 0 };
     int made = 0, r = 0;
     for (; made < n; made++) {
         qurt_thread_attr_t a;
@@ -115,7 +142,7 @@ static int start(Job * j, int n) {
         qurt_thread_join(t[i], &s);
         r |= j[i].r;
     }
-    for (int i = 0; i < 4; i++) free(stack[i]);
+    for (int i = 0; i <= TEAM_MAX; i++) free(stack[i]);
     return made == n ? r : -1;
 }
 AEEResult q4npu_check(remote_handle64 h, const unsigned char * file, int size, char * text, int n) {
@@ -135,5 +162,43 @@ AEEResult q4npu_time(remote_handle64 h, int what, int threads, int reps, const u
     const int r = start(j, threads);
     *cycles = HAP_perf_get_pcycles() - p, *us = HAP_perf_get_time_us() - t, *done = 0;
     for (int i = 0; i < threads; i++) *done += j[i].done;
+    return r;
+}
+AEEResult q4npu_clock(remote_handle64 h, int level) {
+    if (level < 0 || level >= (int) (sizeof corners / sizeof *corners)) return -1;
+    return power((Ctx *) (uintptr_t) h, 1, corners[level]);
+}
+AEEResult q4npu_moe(
+    remote_handle64 h, int fd, int at, int size, int threads, int reps, unsigned char * y, int yn, char * text, int n, uint64 * cycles, uint64 * us) {
+    static MoeFile f;
+    Ctx * c = (Ctx *) (uintptr_t) h;
+    void * base = 0;
+    uint64 pa;
+    text[0] = 0;
+    *cycles = *us = 0;
+    if (!c->vtcm || threads < 1 || threads > 4) return -1;
+    int r = HAP_mmap_get(fd, &base, &pa);
+    if (r) return snprintf(text, n, "FAIL not shared: 0x%x\n", r), r;
+    const uint8_t * p = (const uint8_t *) base + at;
+    Check k = { p + 4, p + size, text, n, 0, 0 };   // 先頭の 4バイトは種類
+    moe_file(&k, &f);
+    hf * x = memalign(128, 2 * D * T_MAX);
+    r = -1;
+    if (!k.bad && x && yn == 2 * (D + N_USED) * f.T && moe_tiles(f.T, threads) + 1 <= (int) (VTCM / HTP_TILE)) {
+        static Team team;
+        memset(&team, 0, sizeof team);
+        team.n = threads;
+        Job j[TEAM_MAX + 1];
+        to_hf(f.x, x, D * f.T);
+        hmx_unit_scale(c->vtcm);
+        for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .moe = &f, .x = x, .y = (hf *) y, .team = &team };
+        const uint64_t t = HAP_perf_get_time_us(), q = HAP_perf_get_pcycles();
+        r = start(j, threads + 1);
+        *cycles = HAP_perf_get_pcycles() - q, *us = HAP_perf_get_time_us() - t;
+        memcpy(y + 2 * D * f.T, moe_work.r.id, 2 * N_USED * f.T);
+        if (!r) route_result(&k, &f, &moe_work.r), r = k.bad;
+    }
+    free(x);
+    HAP_mmap_put(fd);
     return r;
 }

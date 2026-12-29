@@ -33,39 +33,72 @@ static double relative(const float * x, const float * want, int rows, int n, dou
     }
     return sqrt(d / a);
 }
-static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
-    static Route r;
-    Check k = { file, file + size, log, cap, 0, 0 };
-    const int32_t * h = take(&k, 12);
-    const int T = h[0], G = groups_of(T);
-    if (T < 1 || T > 256) return result(&k, 0, "unexpected number of tokens"), 1;
-    enum { M4 = KD * KF * Q4T_BYTES, M8 = KD * KF * Q8T_BYTES };
-    const float * xf = take(&k, 4 * D * T);
+typedef struct {   // htp_vectors の作ったファイル (種類 0) の中身
+    int T, e0, e1, first, count;   // first: 重みがある最初の Expert、count: その数
+    const float *x, *w, *want, *cpu;
+    const int32_t * id;
     Moe m;
-    m.router = take(&k, 2 * D * N_EXPERT);
-    m.shared_gate = take(&k, 4 * D);
-    const int32_t * used = take(&k, 4 * N_EXPERT);
-    const uint8_t * s = take(&k, 3 * M8);
-    m.shared = (Expert) { s, s + M8, s + 2 * M8, D, FF, 1 };
-    int first = -1, count = 0;
-    for (int e = 0; e < N_EXPERT; e++) {
-        m.expert[e] = used[e] ? take(&k, 3 * M4) : 0;
-        if (used[e]) first = first < 0 ? e : first, count++;
+} MoeFile;
+static void moe_file(Check * k, MoeFile * f) {
+    enum { M4 = KD * KF * Q4T_BYTES, M8 = KD * KF * Q8T_BYTES };
+    const int32_t * h = take(k, 12);
+    f->T = h[0], f->e0 = h[1], f->e1 = h[2], f->first = -1, f->count = 0;
+    const int T = f->T;
+    if (T < 1 || T > T_MAX) {
+        result(k, 0, "unexpected number of tokens");
+        return;
     }
-    const int32_t * id = take(&k, 4 * T * N_USED);
-    const float *w = take(&k, 4 * T * (N_USED + 1)), *want = take(&k, 4 * D * T), *cpu = take(&k, 4 * D * T);
+    f->x = take(k, 4 * D * T);
+    f->m.router = take(k, 2 * D * N_EXPERT);
+    f->m.shared_gate = take(k, 4 * D);
+    const int32_t * used = take(k, 4 * N_EXPERT);
+    const uint8_t * s = take(k, 3 * M8);
+    f->m.shared = (Expert) { s, s + M8, s + 2 * M8, D, FF, 1 };
+    for (int e = 0; e < N_EXPERT; e++) {
+        f->m.expert[e] = used[e] ? take(k, 3 * M4) : 0;
+        if (used[e]) f->first = f->first < 0 ? e : f->first, f->count++;
+    }
+    for (int e = f->e0; e < f->e1; e++)
+        if (!used[e]) f->m.expert[e] = f->m.expert[f->first < 0 ? 0 : f->first];   // 僅差で違うものを選んだとき。重みが無いので別のもので代える (誤差に出る)
+    f->id = take(k, 4 * T * N_USED);
+    f->w = take(k, 4 * T * (N_USED + 1)), f->want = take(k, 4 * D * T), f->cpu = take(k, 4 * D * T);
+}
+static void route_result(Check * k, const MoeFile * f, const Route * r) {   // 振り分け: 選んだ Expert と重み
+    int other = 0;
+    float we = 0;
+    for (int t = 0; t < f->T; t++) {
+        const float * w = f->w + t * (N_USED + 1);
+        for (int i = 0; i < N_USED; i++) {
+            int j = 0;
+            while (j < N_USED && f->id[t * N_USED + j] != r->id[t * N_USED + i]) j++;
+            if (j == N_USED) other++;
+            else we = fmaxf(we, fabsf((float) r->w[t * N_USED + i] - w[j]));
+        }
+        we = fmaxf(we, fabsf((float) r->shared[t] - w[N_USED]));
+    }
+    char line[200];
+    snprintf(line, sizeof line, "route: %d of %d choices differ, weights at most %.5f off", other, f->T * N_USED, we);
+    result(k, other <= f->T * N_USED / 100 && we < 0.005f, line);
+}
+static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
+    static MoeWork r;
+    static MoeFile f;
+    Check k = { file, file + size, log, cap, 0, 0 };
+    moe_file(&k, &f);
     if (k.bad) return 1;
-    uint8_t *unit = vtcm, *act = unit + HTP_TILE, *work = act + (size_t) G * KD * HTP_TILE;
+    const int T = f.T, first = f.first;
+    const uint8_t * s = f.m.shared.gate;
+    uint8_t *unit = vtcm, *work = unit + HTP_TILE;
     hmx_unit_scale(unit);
     Q6_bias_mxmem2_A(unit);
     char line[200];
 
     // 重みを開く: 1つずつの計算と比べる
     float e4 = 0, e8 = 0, eb = 0;
-    q4t_to_tiles(m.expert[first], work, KD);
+    q4t_to_tiles(f.m.expert[first], work, KD);
     for (int i = 0; i < 32 * D; i += 7) {
         const int c = i / 32, o = i % 32;
-        const uint8_t * p = m.expert[first] + c / 32 * Q4T_BYTES;
+        const uint8_t * p = f.m.expert[first] + c / 32 * Q4T_BYTES;
         const int q = p[c % 32 / 8 * 128 + o * 4 + c % 4];
         const hf * d = (const hf *) (p + 512 + o * 4);
         const float a = (float) d[0] * (c & 4 ? q >> 4 : q & 15) + (float) d[1], b = ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)];
@@ -78,13 +111,13 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
         const float d = ((const hf *) (p + 1024))[o], a = d * (int8_t) p[c % 32 / 4 * 128 + o * 4 + c % 4];
         e8 = fmaxf(e8, fabsf(a - ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)]) / (fabsf(d) + 1e-9f));
     }
-    bf16_to_tiles(m.router + 96 * D, D, work, KD);
+    bf16_to_tiles(f.m.router + 96 * D, D, work, KD);
     for (int i = 0; i < 32 * D; i += 7) {
         const int c = i / 32, o = i % 32;
         union {
             uint32_t u;
             float f;
-        } a = { (uint32_t) m.router[(96 + o) * D + c] << 16 };
+        } a = { (uint32_t) f.m.router[(96 + o) * D + c] << 16 };
         eb = fmaxf(eb, fabsf(a.f - ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)]) / (fabsf(a.f) + 1e-4f));
     }
     snprintf(line, sizeof line, "weights: 4bit %.4f of a step, 8bit %.4f of a step, router %.5f relative, at most", e4, e8, eb);
@@ -105,40 +138,20 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     snprintf(line, sizeof line, "silu: at most %.6f off (relative above 1; at %.2f)", se, sx);
     result(&k, se < 0.003f, line);
 
-    // 振り分け: 選んだ Expert と重み
+    // 1層分
     hf *x = memalign(128, 2 * D * T), *y = memalign(128, 2 * D * T);
-    to_hf(xf, x, D * T);
-    for (int g = 0; g < G; g++) gather_tiles(x + g * 32 * D, D, 0, min_i(32, T - g * 32), act + g * KD * HTP_TILE, KD);
-    route(&m, x, act, T, &r, work);
-    int other = 0, most = 0;
-    float we = 0;
-    int per[N_EXPERT] = { 0 };
-    for (int t = 0; t < T; t++) {
-        for (int i = 0; i < N_USED; i++) {
-            const int e = r.id[t * N_USED + i];
-            int j = 0;
-            while (j < N_USED && id[t * N_USED + j] != e) j++;
-            if (++per[e] > most) most = per[e];
-            if (j == N_USED) other++;
-            else we = fmaxf(we, fabsf((float) r.w[t * N_USED + i] - w[t * (N_USED + 1) + j]));
-            if (!m.expert[e] && e >= h[1] && e < h[2])
-                m.expert[e] = m.expert[first];   // 僅差で違うものを選んだとき。重みが無いので別のもので代える (誤差に出る)
-        }
-        we = fmaxf(we, fabsf((float) r.shared[t] - w[t * (N_USED + 1) + N_USED]));
-    }
-    snprintf(line, sizeof line, "route: %d of %d choices differ, weights at most %.5f off", other, T * N_USED, we);
-    result(&k, other <= T * N_USED / 100 && we < 0.005f, line);
-
-    // 1層分の合算
-    memset(y, 0, 2 * D * T);
-    experts(&m, x, act, T, &r, h[1], h[2], y, work, &silu);
+    static Team team;
+    memset(&team, 0, sizeof team);
+    team.n = 1;
+    to_hf(f.x, x, D * T);
+    moe_net(&f.m, x, T, f.e0, f.e1, y, work, &r, &silu, &team, 0);
+    route_result(&k, &f, &r.r);
     float * out = memalign(128, 4 * D * T);
     if (!x || !y || !out) return result(&k, 0, "no memory"), 1;
     to_sf(y, out, D * T);
     double worst;
-    const double n = relative(out, want, T, D, &worst), c = relative(cpu, want, T, D, 0);
-    snprintf(line, sizeof line, "moe: %d tokens, %d experts (at most %d tokens each): relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, count,
-        most, n, worst, c);
+    const double n = relative(out, f.want, T, D, &worst), c = relative(f.cpu, f.want, T, D, 0);
+    snprintf(line, sizeof line, "moe: %d tokens, %d experts: relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, f.count, n, worst, c);
     result(&k, n <= c, line);
     free(x), free(y), free(out);
     return k.bad;

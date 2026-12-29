@@ -1,9 +1,12 @@
 // CPU 側: host <libcdsprpc.dll> <NPU のプログラムのフォルダー> [htp_vectors が作ったファイル]...
+//         host <libcdsprpc.dll> <NPU のプログラムのフォルダー> --moe <全 Expert が入ったファイル>   (MoE 1層分の速さ、電力、精度)
 // 自作のプログラムを開き、照合し、部品ごとの速さと電力を測る。署名したカタログ (.cat) が無いと、open が 0x80000406 で断られる
 #include "meter.hpp"
 #include "q4npu.h"
 #include "work_kinds.h"
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -37,11 +40,103 @@ static const Kind kinds[] = {
     { W_SCATTER, 1, "add outputs, 1 thread", "M tiles/s", 1e-6, 0 },
     { W_DELTA_CORE, 1, "DeltaNet state update, 1 thread", "k token heads/s", 1e-3, 0 },
     { W_DELTA, 1, "DeltaNet, one layer, 1 thread", "k tokens/s", 1e-3, 1 },
-    { W_EXPERT16, 1, "expert, 16 tokens, 1 thread", "GMAC/s", 1024e-9, 0 },
-    { W_EXPERT32, 1, "expert, 32 tokens, 1 thread", "GMAC/s", 1024e-9, 0 },
-    { W_EXPERT64, 1, "expert, 64 tokens, 1 thread", "GMAC/s", 1024e-9, 1 },
-    { W_EXPERT128, 1, "expert, 128 tokens, 1 thread", "GMAC/s", 1024e-9, 0 },
 };
+typedef void * (*Alloc)(int, uint32_t, int);
+// 512トークン、256 Expert の1層分を、本物の重みと入力で計算する
+static int moe(remote_handle64 h, const char * path, Alloc alloc) {
+    enum { AT = 112 };   // 先頭の 16バイトの後が 128 の倍数に来るようにする
+    auto to_fd = (int (*)(void *))(void *) GetProcAddress(drv, "rpcmem_to_fd");
+    FILE * f = fopen(path, "rb");
+    if (!f || !to_fd) return printf("cannot open %s\n", path), 1;
+    fseek(f, 0, SEEK_END);
+    const int n = ftell(f), room = (n + AT + 4095) / 4096 * 4096;
+    fseek(f, 0, SEEK_SET);
+    auto * base = (unsigned char *) alloc(25, 1, room);
+    if (!base || (int) fread(base + AT, 1, n, f) != n) return printf("cannot read %s\n", path), 1;
+    fclose(f);
+    const int fd = to_fd(base);
+    double t0 = Meter::wall();
+    int r = sym("fastrpc_mmap", fastrpc_mmap)(3, fd, base, 0, room, FASTRPC_MAP_FD);
+    printf("share %.0f MB: 0x%x, %.1f ms\n", room / 1048576.0, r, (Meter::wall() - t0) * 1e3);
+    if (r) return 1;
+    const int T = ((const int *) (base + AT))[1], N = T * 2048, SIZE = 2 * (N + 8 * T);
+    const auto *cpu = (const float *) (base + AT + n) - N, *want = cpu - N;
+    const auto * id = (const int *) want - 17 * T;
+    auto *y = (__fp16 *) alloc(25, 1, SIZE), *first = (__fp16 *) alloc(25, 1, SIZE);
+    static char text[4096];
+    uint64 cyc = 0, us = 0;
+    int bad = 0;
+    auto run = [&](int threads, int reps, __fp16 * o) {
+        r = q4npu_moe(h, fd, AT, n, threads, reps, (unsigned char *) o, SIZE, text, sizeof text, &cyc, &us);
+        if (r || !us) printf("FAIL moe 0x%x\n%s", r, text);
+        return !r && us;
+    };
+    if (!run(1, 1, first)) return 1;
+    printf("%s", text);
+    // 正解と違う Expert を選んだトークンは分けて見る。CPU の値は、正解の Expert と重みを使って計算したもの
+    std::vector<bool> other(T);
+    int count = 0;
+    double gap = 0;   // 代わりに選んだ Expert との点数の差 (重みの比は e^差)
+    const auto * x = (const float *) (base + AT + 16);
+    const auto * router = (const unsigned short *) (x + N);
+    auto score = [&](int t, int e) {
+        double q = 0;
+        for (int i = 0; i < 2048; i++) q += (double) x[t * 2048 + i] * std::bit_cast<float>((unsigned) router[e * 2048 + i] << 16);
+        return q;
+    };
+    for (int t = 0; t < T; t++) {
+        const auto * mine = (const short *) (first + N) + 8 * t;
+        const int * right = id + 8 * t;
+        double low = 1e9, high = -1e9;
+        for (int i = 0; i < 8; i++) {
+            if (std::find(mine, mine + 8, right[i]) == mine + 8) other[t] = true, count++, high = std::max(high, score(t, right[i]));
+            if (std::find(right, right + 8, mine[i]) == right + 8) low = std::min(low, score(t, mine[i]));
+        }
+        if (other[t]) gap = std::max(gap, high - low);
+    }
+    auto error = [&](auto * v, int kind) {   // kind 0: 全部、1: 選んだ Expert が同じトークン、2: 違うトークン
+        double d = 0, a = 0;
+        for (int i = 0; i < N; i++)
+            if (!kind || other[i / 2048] == (kind == 2)) d += ((double) v[i] - want[i]) * ((double) v[i] - want[i]), a += (double) want[i] * want[i];
+        return std::sqrt(d / a);
+    };
+    printf("relative error, all tokens:                NPU %.5f, the CPU kernels %.5f\n", error(first, 0), error(cpu, 0));
+    printf("relative error, same experts (%3d tokens): NPU %.5f, the CPU kernels %.5f\n", T - (int) std::count(other.begin(), other.end(), true),
+        error(first, 1), error(cpu, 1));
+    printf("relative error, a different one:           NPU %.5f, the CPU kernels %.5f; %d choices, scores at most %.4f apart\n", error(first, 2), error(cpu, 2),
+        count, gap);
+    bad |= error(first, 1) > error(cpu, 1);
+    for (int k = 1; k <= 4; k++) {
+        if (!run(k, 1, y)) return 1;
+        const bool same = !memcmp(first, y, SIZE);
+        bad |= !same;
+        if (!run(k, 20, y)) return 1;
+        printf("%d threads: %s, %.2f ms, %.0f tokens/s for this layer, %.0f MHz\n", k, same ? "ok   same bits" : "FAIL different", us / 20e3, T * 20e6 / us,
+            (double) cyc / us);
+    }
+    Meter m;
+    static const char * level[] = { "SVS", "NOM", "TURBO" };
+    printf("%-6s %8s %10s %8s %8s %12s %12s %6s\n", "clock", "MHz", "tokens/s", "watts", "before", "mJ/token", "extra", "other");
+    for (int round = 0; round < 2; round++)
+        for (int c = 2; c >= 0; c--) {
+            if ((r = q4npu_clock(h, c)) || !run(4, 20, y)) return printf("FAIL clock 0x%x\n", r), 1;
+            const int reps = (int) (20 * 6e6 / us);
+            auto a = m.snap();
+            Sleep(3000);
+            auto b = m.snap();
+            auto watts = [&] { return (b.e[0] - a.e[0]) * 3.6e-9 / ((b.t[0] - a.t[0]) * 1e-3); };
+            const double idle = watts();
+            a = m.snap();
+            if (!run(4, reps, y)) return 1;
+            b = m.snap();
+            const double w = watts(), s = us * 1e-6, wall = b.wall - a.wall, other = (b.total - a.total - (b.idle - a.idle) - (b.own - a.own)) / wall;
+            printf("%-6s %8.0f %10.0f %8.1f %8.1f %12.3f %12.3f %6.1f%s\n", level[c], (double) cyc / us, reps * T / s, w, idle,
+                w * s / (reps * (double) T) * 1e3, (w - idle) * s / (reps * (double) T) * 1e3, other, other > 1 ? " *" : "");
+            bad |= memcmp(first, y, SIZE) != 0;
+        }
+    printf("%s\n", bad ? "FAIL" : "ok   every run gave the same bits");
+    return bad;
+}
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 3) return 1;
@@ -58,10 +153,15 @@ int main(int argc, char ** argv) {
     q4npu_info(h, text, sizeof text);
     printf("%s", text);
     // NPU と共有するメモリ。ここに置くと、呼び出しのときに写しが作られない
-    auto alloc = (void * (*)(int, uint32_t, int) )(void *) GetProcAddress(drv, "rpcmem_alloc");
+    auto alloc = (Alloc) (void *) GetProcAddress(drv, "rpcmem_alloc");
     auto release = (void (*)(void *))(void *) GetProcAddress(drv, "rpcmem_free");
     if (!alloc || !release) return printf("no shared memory\n"), 1;
     int bad = strstr(text, "FAIL") != nullptr;
+    if (argc == 5 && !strcmp(argv[3], "--moe")) {
+        bad |= moe(h, argv[4], alloc);
+        q4npu_close(h);
+        return bad;
+    }
     for (int i = 3; i < argc; i++) {
         FILE * f = fopen(argv[i], "rb");
         if (!f) return printf("cannot open %s\n", argv[i]), 1;
