@@ -81,28 +81,44 @@ typedef struct {
     struct Layer * layer;
 } Job;
 enum { COPIES = 6 };
-typedef struct Layer {   // 1層分の計算。moe と delta のどちらか
+typedef struct Layer {   // 1層分の計算。moe、delta、qsa、hc のどれか
     const MoeFile * moe;
     const DeltaFile * delta;
+    const QsaFile * qsa;
+    const HcFile * hc;
+    QsaState kv;
+    hf * prev;   // hc の、先に足す値
     int T;
     hf *x, *y;
-    hf *state[COPIES], *hist[COPIES];   // DeltaNet の状態。毎回同じ所から始める。写した直後は L2 に載っているので、別の写しを順に使う
+    hf *state[COPIES], *hist[COPIES];   // DeltaNet の状態と、hc の残差と強さ。毎回同じ所から始める。写した直後は L2 に載っているので、別の写しを順に使う
     uint64_t cycles, us;   // 状態を写す時間は含まない
     Team team;
 } Layer;
 static MoeWork moe_work;
 static DeltaGate delta_gate;
-static void fresh(Layer * l, int i) { memcpy(l->state[i], l->delta->state, 2 * GV * GD * GD), memcpy(l->hist[i], l->delta->hist, 2 * 3 * GC); }
+static QsaWork qsa;
+static void fresh(Layer * l, int i) {
+    if (l->delta) memcpy(l->state[i], l->delta->state, 2 * GV * GD * GD), memcpy(l->hist[i], l->delta->hist, 2 * 3 * GC);
+    else {
+        to_hf(l->hc->res, l->state[i], HS * D * l->T);
+        for (int k = 0; k < HS * l->T; k++) l->hist[i][k] = (hf) l->hc->add[k];
+    }
+}
 static void layer(Layer * l, int reps, uint8_t * vtcm, int id) {
     const DeltaTable tab = delta_table();
     const MoeFile * f = l->moe;
     const DeltaFile * d = l->delta;
+    const QsaFile * k = l->qsa;
+    const HcFile * h = l->hc;
     for (int i = 0; i < reps; i++) {
         const int c = i % COPIES;
-        if (d && id == 0 && i) fresh(l, (i + COPIES - 1) % COPIES);
+        if ((d || h) && id == 0 && i) fresh(l, (i + COPIES - 1) % COPIES);
+        if (k && id == 0) memcpy(l->kv.ring, k->ring, QRING * 4 * QID);   // KV と検索キーは、毎回同じ所に同じ値を書くので戻さない
         meet(&l->team, id);
         const uint64_t t = HAP_perf_get_time_us(), q = HAP_perf_get_pcycles();
         if (f) moe_net(&f->m, l->x, f->T, f->e0, f->e1, l->y, vtcm, &moe_work, &tab.silu, &l->team, id);
+        else if (k) qsa_net(&k->m, l->x, k->rot, k->P, k->T, &l->kv, k->h0, k->h1, k->s0, k->s1, l->y, &qsa, vtcm, &tab, &l->team, id);
+        else if (h) hc_net(&h->m, l->state[c], h->T, l->prev, l->hist[c], h->c0, h->c1, l->y, vtcm, &tab, &l->team, id);
         else delta_net(&d->m, l->x, d->T, l->state[c], l->hist[c], d->h0, d->h1, d->s0, d->s1, l->y, &delta_gate, vtcm, &tab, &l->team, id);
         if (id == 0) l->us += HAP_perf_get_time_us() - t, l->cycles += HAP_perf_get_pcycles() - q;
     }
@@ -190,6 +206,8 @@ AEEResult q4npu_layer(
     remote_handle64 h, int fd, int at, int size, int threads, int reps, unsigned char * y, int yn, char * text, int n, uint64 * cycles, uint64 * us) {
     static MoeFile f;
     static DeltaFile d;
+    static QsaFile a;
+    static HcFile g;
     static Layer l;
     Ctx * c = (Ctx *) (uintptr_t) h;
     void * base = 0;
@@ -200,34 +218,58 @@ AEEResult q4npu_layer(
     int r = HAP_mmap_get(fd, &base, &pa);
     if (r) return snprintf(text, n, "FAIL not shared: 0x%x\n", r), r;
     const uint8_t * p = (const uint8_t *) base + at;
-    const int delta = *(const int32_t *) p == 1;
+    const int kind = *(const int32_t *) p, delta = kind == 1;   // 0: MoE、1: DeltaNet、2: QSA、3: Hyper-Connections
     Check k = { p + 4, p + size, text, n, 0, 0 };
     memset(&l, 0, sizeof l);
     if (delta) delta_file(&k, &d), l.delta = &d, l.T = d.T;
+    else if (kind == 2) qsa_file(&k, &a), l.qsa = &a, l.T = a.T;
+    else if (kind == 3) hc_file(&k, &g), l.hc = &g, l.T = g.T;
     else moe_file(&k, &f), l.moe = &f, l.T = f.T;
-    int ok = !k.bad && yn == 2 * (delta ? D * l.T + GV * GD * GD : (D + N_USED) * l.T)
-        && (delta ? delta_tiles(l.T, threads) : moe_tiles(l.T, threads)) + 1 <= (int) (VTCM / HTP_TILE) && (l.x = memalign(128, 2 * D * l.T));
-    for (int i = 0; ok && delta && i < COPIES; i++) {
-        l.state[i] = memalign(128, 2 * GV * GD * GD), l.hist[i] = memalign(128, 2 * 3 * GC);
+    const int more = delta ? GV * GD * GD
+        : kind == 2        ? 2 * QKV * l.T * QROW / 2
+        : kind == 3        ? HS * (D + 1) * l.T
+                           : N_USED * l.T;   // 出力の後ろに付ける、進めた後の状態、書いた KV、残差と強さ、選んだ Expert
+    const int tiles = delta ? delta_tiles(l.T, threads) : kind == 2 ? QSA_TILES : kind == 3 ? hc_tiles(l.T, threads) : moe_tiles(l.T, threads);
+    int ok = !k.bad && yn == 2 * (D * l.T + more) && tiles + 1 <= (int) (VTCM / HTP_TILE) && (l.x = memalign(128, 2 * D * l.T));
+    void * room = 0;
+    if (ok && kind == 2) {
+        const int N = a.P + a.T;
+        l.kv = qsa_state(&a), room = memalign(128, qsa_room(N));
+        if ((ok = l.kv.k && l.kv.v && l.kv.ip && l.kv.ring && room)) qsa_work(&qsa, room, N);
+    }
+    if (ok && kind == 3 && (ok = (l.prev = memalign(128, 2 * D * l.T)) != 0)) to_hf(g.y, l.prev, D * l.T);
+    for (int i = 0; ok && (delta || kind == 3) && i < COPIES; i++) {
+        l.state[i] = memalign(128, delta ? 2 * GV * GD * GD : 2 * HS * D * l.T), l.hist[i] = memalign(128, 2 * 3 * GC);
         if ((ok = l.state[i] && l.hist[i])) fresh(&l, i);
     }
     r = -1;
     if (ok) {
         Job j[TEAM_MAX + 1];
         l.team.n = threads, l.y = (hf *) y;
-        to_hf(delta ? d.x : f.x, l.x, D * l.T);
+        if (kind != 3) to_hf(delta ? d.x : kind == 2 ? a.x : f.x, l.x, D * l.T);
         hmx_unit_scale(c->vtcm);
         for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .reps = reps, .layer = &l };
         r = start(j, threads + 1);
         *cycles = l.cycles, *us = l.us;
-        hf * more = l.y + D * l.T;   // 出力の後ろに、選んだ Expert か、進めた後の状態を付ける
+        hf * end = l.y + D * l.T;
         const hf * state = l.state[(reps - 1) % COPIES];
-        if (delta) memcpy(more, state, 2 * GV * GD * GD);
-        else memcpy(more, moe_work.r.id, 2 * N_USED * l.T);
-        if (!r) delta ? delta_result(&k, &d, &delta_gate, l.y, state) : route_result(&k, &f, &moe_work.r), r = k.bad;
+        if (delta) memcpy(end, state, 2 * more);
+        else if (kind == 2)
+            for (int i = 0; i < 2 * QKV; i++)
+                memcpy((uint8_t *) end + i * l.T * QROW, (i < QKV ? l.kv.k : l.kv.v) + ((size_t) (i % QKV) * l.kv.n_ctx + a.P) * QROW, l.T * QROW);
+        else if (kind == 3) memcpy(end, state, 2 * HS * D * l.T), memcpy(end + HS * D * l.T, l.hist[(reps - 1) % COPIES], 2 * HS * l.T);
+        else memcpy(end, moe_work.r.id, 2 * more);
+        if (!r) {
+            if (delta) delta_result(&k, &d, &delta_gate, l.y, state);
+            else if (kind == 2) qsa_result(&k, &a, &qsa, l.y, &l.kv);
+            else if (kind == 3) hc_result(&k, &g, state, l.y, l.hist[(reps - 1) % COPIES]);
+            else route_result(&k, &f, &moe_work.r);
+            r = k.bad;
+        }
     }
     for (int i = 0; i < COPIES; i++) free(l.state[i]), free(l.hist[i]);
-    free(l.x);
+    if (kind == 2) qsa_free(&l.kv);
+    free(room), free(l.x), free(l.prev);
     HAP_mmap_put(fd);
     return r;
 }

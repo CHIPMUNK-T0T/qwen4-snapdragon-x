@@ -1,5 +1,5 @@
 // CPU 側: host <libcdsprpc.dll> <NPU のプログラムのフォルダー> [htp_vectors が作ったファイル]...
-//         host <libcdsprpc.dll> <NPU のプログラムのフォルダー> --layer <1層分の全部の重みが入ったファイル>   (MoE か DeltaNet の1層分の速さ、電力、精度)
+//         host <libcdsprpc.dll> <NPU のプログラムのフォルダー> --layer <1層分の全部の重みが入ったファイル>   (MoE、DeltaNet、QSA、Hyper-Connections の1層分の速さ、電力、精度)
 // 自作のプログラムを開き、照合し、部品ごとの速さと電力を測る。署名したカタログ (.cat) が無いと、open が 0x80000406 で断られる
 #include "meter.hpp"
 #include "q4npu.h"
@@ -84,7 +84,7 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     if (!f || !to_fd) return printf("cannot open %s\n", path), 1;
     int kind = -1;
     fread(&kind, 4, 1, f);
-    const int AT = 128 - (kind ? 24 : 16);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
+    const int AT = 128 - (kind >= 2 ? 32 : kind ? 24 : 16);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
     fseek(f, 0, SEEK_END);
     const int n = ftell(f), room = (n + AT + 4095) / 4096 * 4096;
     fseek(f, 0, SEEK_SET);
@@ -96,7 +96,13 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     int r = sym("fastrpc_mmap", fastrpc_mmap)(3, fd, base, 0, room, FASTRPC_MAP_FD);
     printf("share %.0f MB: 0x%x, %.1f ms\n", room / 1048576.0, r, (Meter::wall() - t0) * 1e3);
     if (r) return 1;
-    const int T = ((const int *) (base + AT))[1], N = T * 2048, SIZE = 2 * (N + (kind ? 32 * 128 * 128 : 8 * T));
+    const int T = ((const int *) (base + AT))[kind == 2 ? 2 : 1], N = T * 2048,
+              SIZE = 2
+        * (N
+            + (kind == 3        ? 4 * 2049 * T
+                    : kind == 2 ? 2 * T * 272
+                    : kind      ? 32 * 128 * 128
+                                : 8 * T));
     auto *y = (__fp16 *) alloc(25, 1, SIZE), *first = (__fp16 *) alloc(25, 1, SIZE);
     static char text[4096];
     uint64 cyc = 0, us = 0;

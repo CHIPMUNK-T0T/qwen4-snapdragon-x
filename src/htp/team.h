@@ -10,6 +10,7 @@ typedef struct {   // 行列積の組。out[i * step + j] = act[i] * wgt[j] (i <
     const uint8_t *act, *wgt;
     uint8_t * out;
     int n, far, G, J, step;
+    const uint8_t * small;   // 0 でなければ、結果を 1/64 にする。hmx_unit_scale を書いた番地
 } Mul;
 typedef struct Team Team;
 typedef struct Slot {
@@ -30,9 +31,11 @@ struct Team {
 static inline void nap(void) { asm volatile("pause(#16)"); }
 static inline int grab(Team * t) { return __atomic_fetch_add(&t->next, 1, __ATOMIC_RELAXED); }
 static inline void mul_run(const Mul * m) {
+    if (m->small) Q6_bias_mxmem2_A((void *) (m->small + 256));
     for (int i = 0; i < m->G; i++)
         for (int j = 0; j < m->J; j++) hmx_mul(m->act + i * m->far * HTP_TILE, m->wgt + j * m->n * HTP_TILE, m->n, m->out + (i * m->step + j) * HTP_TILE);
     (void) *(const volatile uint8_t *) (m->out + ((m->G - 1) * m->step + m->J - 1) * HTP_TILE);   // 最後のタイルが読めれば、書き込みは終わっている
+    if (m->small) Q6_bias_mxmem2_A((void *) m->small);
 }
 static inline void hmx_serve(Team * t) {   // HMX を確保したスレッドで呼ぶ。quit まで戻らない
     while (!__atomic_load_n(&t->quit, __ATOMIC_ACQUIRE)) {

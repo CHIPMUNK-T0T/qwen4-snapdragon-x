@@ -1,6 +1,7 @@
 // 自作カーネルの照合。シミュレーター (tests/htp_sim.c) と実機 (tools/htp/device) で同じものを使う
 #pragma once
-#include "delta.h"
+#include "ngram.h"
+#include "qsa.h"
 #include <stdio.h>
 #include <stdlib.h>
 typedef struct {
@@ -237,8 +238,237 @@ static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char *
     free(x), free(y), free(state), free(past);
     return k.bad;
 }
-// file: htp_vectors や htp_vectors_delta が作ったファイルの中身。先頭の整数が種類。vtcm: 8MB。HMX を使えるようにしてから呼ぶ。合わなければ 1 を返す
+typedef struct {   // htp_vectors_qsa の作ったファイル (種類 2) の中身
+    int P, T, h0, h1, s0, s1;
+    const float *x, *rot, *ip, *ring, *want, *cpu, *right[2];   // right: K、V、検索キーの正解と CPU の値
+    const uint8_t *k, *v;
+    const uint32_t * sel;
+    Qsa m;
+} QsaFile;
+static void qsa_file(Check * k, QsaFile * f) {
+    const int32_t * h = take(k, 28);
+    f->P = h[0], f->T = h[1], f->h0 = h[2], f->h1 = h[3], f->s0 = h[4], f->s1 = h[5];
+    const int T = f->T, N = f->P + T, W = (f->s1 - f->s0) * 32, blocks = N / 4 - f->P / 4;
+    if (T < 1 || T > QT || f->P < 0) {
+        result(k, 0, "unexpected number of tokens");
+        return;
+    }
+    enum { S8 = KD * Q8T_BYTES };
+    f->x = take(k, 4 * D * T);
+    f->m.q = take(k, 256 * S8), f->m.o = take(k, KD * QH * QB * Q8T_BYTES), f->m.k = take(k, 16 * S8), f->m.v = take(k, 16 * S8);
+    f->m.ik = take(k, 2 * QID * D), f->m.iq = take(k, 2 * QIH * QID * D);
+    f->m.kn = take(k, 1024), f->m.qn = take(k, 1024), f->m.ikn = take(k, 512), f->m.iqn = take(k, 512);
+    f->rot = take(k, 4 * 64 * (3 + T));
+    f->k = take(k, 2 * (size_t) N * QROW), f->v = take(k, 2 * (size_t) N * QROW), f->ip = take(k, N / 4 * 4 * QID), f->ring = take(k, QRING * 4 * QID);
+    f->want = take(k, 4 * T * W), f->cpu = take(k, 4 * T * W);
+    for (int i = 0; i < 2; i++) f->right[i] = take(k, 4 * (4 * T * 256 + blocks * QID));
+    f->sel = take(k, 4 * T * ((N / 4 + 31) / 32));
+}
+static QsaState qsa_state(const QsaFile * f) {   // 書き込む先の写し
+    const int N = f->P + f->T;
+    const size_t kv = 2 * (size_t) N * QROW, ip = N / 4 * 4 * QID;
+    QsaState s = { memalign(128, kv), memalign(128, kv), N, memalign(128, ip + 128), memalign(128, QRING * 4 * QID) };
+    if (s.k && s.v && s.ip && s.ring) memcpy(s.k, f->k, kv), memcpy(s.v, f->v, kv), memcpy(s.ip, f->ip, ip), memcpy(s.ring, f->ring, QRING * 4 * QID);
+    return s;
+}
+static void qsa_free(QsaState * s) { free(s->k), free(s->v), free(s->ip), free(s->ring); }
+static void qsa_result(Check * k, const QsaFile * f, const QsaWork * w, const hf * y, const QsaState * st) {
+    const int T = f->T, P = f->P, W = (f->s1 - f->s0) * 32, blocks = (P + T) / 4 - P / 4, words = ((P + T) / 4 + 31) / 32;
+    char line[200];
+    static float r[QT * 256];
+    const char * name[3] = { "K", "V", "search keys" };
+    for (int i = 0; i < 3; i++) {
+        double d = 0, a = 0, c = 0;
+        for (int h = 0; h < (i < 2 ? 2 : 1); h++) {
+            const int rows = i < 2 ? T : blocks, n = i < 2 ? 256 : QID;
+            const float *want = f->right[0] + (i < 2 ? (i * 2 + h) * T * 256 : 4 * T * 256), *cpu = f->right[1] + (want - f->right[0]);
+            for (int t = 0; t < rows; t++)
+                for (int j = 0; j < n; j++) {
+                    const uint8_t * p = (i ? st->v : st->k) + ((size_t) h * st->n_ctx + P + t) * QROW;
+                    hf s = 0;
+                    if (i < 2) memcpy(&s, p + 256 + j / 32 * 2, 2);
+                    const double x = i < 2 ? (float) s * (int8_t) p[j] : st->ip[(size_t) (P / 4 + t) * QID + j], y0 = want[t * n + j], z = cpu[t * n + j];
+                    d += (x - y0) * (x - y0), a += y0 * y0, c += (z - y0) * (z - y0);
+                }
+        }
+        if (a == 0) continue;
+        snprintf(line, sizeof line, "%s: relative error %.5f (the CPU kernels %.5f)", name[i], sqrt(d / a), sqrt(c / a));
+        result(k, sqrt(d / a) <= (i < 2 ? 1.02 * sqrt(c / a) : 0.002), line);
+    }
+    int other = 0, chosen = 0;
+    for (int t = 0; t < T; t++) {
+        const int n = (P + t + 1) / 4;
+        if (n <= QTOP) continue;
+        for (int b = 0; b < n; b++) {
+            const int want = f->sel[t * words + b / 32] >> b % 32 & 1, have = w->sel[(size_t) t * w->stride + b / 32] >> b % 32 & 1;
+            other += want && !have, chosen += have;
+        }
+        if (chosen % QTOP) break;
+    }
+    snprintf(line, sizeof line, "selection: %d of %d blocks differ, %d in all", other, chosen, w->n_cells);
+    result(k, chosen % QTOP == 0 && other <= chosen / 100, line);
+    float * out = r;
+    if (T * W > QT * 256 && !(out = memalign(128, 4 * T * W))) return result(k, 0, "no memory");
+    double worst;
+    for (int t = 0; t < T; t++) to_sf(y + t * D + f->s0 * 32, out + t * W, W);
+    const double n = relative(out, f->want, T, W, &worst), c = relative(f->cpu, f->want, T, W, 0);
+    snprintf(
+        line, sizeof line, "qsa: %d tokens after %d, %d heads: relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, P, f->h1 - f->h0, n, worst, c);
+    result(k, n <= 1.5 * c, line);
+    if (out != r) free(out);
+}
+static int check_qsa(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
+    static QsaFile f;
+    static QsaWork w;
+    static Team team;
+    Check k = { file, file + size, log, cap, 0, 0 };
+    qsa_file(&k, &f);
+    if (k.bad) return 1;
+    QsaState s = qsa_state(&f);
+    hf *x = memalign(128, 2 * D * f.T), *y = memalign(128, 2 * D * f.T);
+    void * room = memalign(128, qsa_room(f.P + f.T));
+    if (!x || !y || !room || !s.k || !s.v || !s.ip || !s.ring) return result(&k, 0, "no memory"), 1;
+    qsa_work(&w, room, f.P + f.T);
+    hmx_unit_scale(vtcm);
+    Q6_bias_mxmem2_A(vtcm);
+    to_hf(f.x, x, D * f.T);
+    float worst = 0;   // exp64: -12〜0
+    for (int i = 0; i < 100; i++) {
+        hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
+        for (int j = 0; j < 64; j++) a[j] = (hf) (-(float) (i * 64 + j) / 533.0f);
+        *(HVX_Vector *) b = exp64(*(HVX_Vector *) a);
+        for (int j = 0; j < 64; j++) worst = fmaxf(worst, fabsf((float) b[j] / 64 / expf(a[j]) - 1));
+    }
+    char line[200];
+    snprintf(line, sizeof line, "exp: relative error at most %.5f", worst);
+    result(&k, worst < 0.02f, line);
+    const DeltaTable tab = delta_table();
+    memset(&team, 0, sizeof team);
+    team.n = 1;
+    qsa_net(&f.m, x, f.rot, f.P, f.T, &s, f.h0, f.h1, f.s0, f.s1, y, &w, vtcm + HTP_TILE, &tab, &team, 0);
+    qsa_result(&k, &f, &w, y, &s);
+    qsa_free(&s), free(x), free(y), free(room);
+    return k.bad;
+}
+typedef struct {   // htp_vectors_hc の作ったファイル (種類 3) の中身
+    int T, c0, c1;
+    const float *res, *y, *add, *after, *want, *cpu, *inj, *cpu_inj;
+    Hc m;
+} HcFile;
+static void hc_file(Check * k, HcFile * f) {
+    const int32_t * h = take(k, 28);
+    f->T = h[0], f->c0 = h[1], f->c1 = h[2];
+    const int T = f->T, W = (f->c1 - f->c0) * 64;
+    if (T < 1 || T > HT) {
+        result(k, 0, "unexpected number of tokens");
+        return;
+    }
+    f->res = take(k, 4 * HS * D * T), f->y = take(k, 4 * D * T), f->add = take(k, 4 * HS * T), f->m.norm = take(k, 4 * HS * D);
+    f->m.down = take(k, HR * HS * HC_STRIP), f->m.inj = take(k, HN * 136), f->m.up = take(k, HN * HR * Q8T_BYTES);
+    f->after = take(k, 4 * HS * D * T), f->want = take(k, 4 * T * W), f->cpu = take(k, 4 * T * W), f->inj = take(k, 4 * HS * T),
+    f->cpu_inj = take(k, 4 * HS * T);
+}
+static void hc_result(Check * k, const HcFile * f, const hf * res, const hf * x, const hf * inj) {
+    const int T = f->T, W = (f->c1 - f->c0) * 64;
+    char line[200];
+    static float r[HT * D] __attribute__((aligned(128)));
+    double d = 0, a = 0, worst;
+    for (int t = 0; t < T * HS; t++) {
+        to_sf(res + t * D, r, D);
+        for (int i = 0; i < D; i++) {
+            const double w = f->after[t * D + i];
+            d += (r[i] - w) * (r[i] - w), a += w * w;
+        }
+    }
+    snprintf(line, sizeof line, "residual after adding: relative error %.5f", sqrt(d / a));
+    result(k, sqrt(d / a) < 0.0005, line);
+    for (int t = 0; t < T * HS; t++) r[t] = (float) inj[t];
+    double n = relative(r, f->inj, T, HS, 0), c = relative(f->cpu_inj, f->inj, T, HS, 0);
+    snprintf(line, sizeof line, "strengths: relative error %.5f (the CPU kernels %.5f)", n, c);
+    result(k, n <= c, line);
+    for (int t = 0; t < T; t++) to_sf(x + t * D + f->c0 * 64, r + t * W, W);
+    n = relative(r, f->want, T, W, &worst), c = relative(f->cpu, f->want, T, W, 0);
+    snprintf(line, sizeof line, "hc: %d tokens, columns %d to %d: relative error %.5f, worst token %.5f (the CPU kernels %.5f)", T, f->c0 * 64, f->c1 * 64, n,
+        worst, c);
+    result(k, n <= c, line);
+}
+static int check_hc(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
+    static HcFile f;
+    static Team team;
+    Check k = { file, file + size, log, cap, 0, 0 };
+    hc_file(&k, &f);
+    if (k.bad) return 1;
+    const int T = f.T;
+    hf *res = memalign(128, 2 * HS * D * T), *y = memalign(128, 2 * D * T), *x = memalign(128, 2 * D * T), *inj = memalign(128, 2 * HS * T);
+    if (!res || !y || !x || !inj) return result(&k, 0, "no memory"), 1;
+    hmx_unit_scale(vtcm);
+    Q6_bias_mxmem2_A(vtcm);
+    to_hf(f.res, res, HS * D * T), to_hf(f.y, y, D * T);
+    for (int i = 0; i < HS * T; i++) inj[i] = (hf) f.add[i];
+    const DeltaTable tab = delta_table();
+    memset(&team, 0, sizeof team);
+    team.n = 1;
+    hc_net(&f.m, res, T, y, inj, f.c0, f.c1, x, vtcm + HTP_TILE, &tab, &team, 0);
+    hc_result(&k, &f, res, x, inj);
+    free(res), free(y), free(x), free(inj);
+    return k.bad;
+}
+static int check_ngram(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {   // 種類 4: htp_vectors_ngram
+    static Team team;
+    Check k = { file, file + size, log, cap, 0, 0 };
+    enum { N = HS * D };
+    const int32_t * h = take(&k, 28);
+    const int P = h[0], T = h[1], s0 = h[2], s1 = h[3];
+    const float *e = take(&k, 4 * D * T), *res = take(&k, 4 * N * T);
+    Ngram m;
+    m.key = take(&k, NK * HC_STRIP), m.value = take(&k, KD * HC_STRIP), m.nk = take(&k, 4 * N), m.nq = take(&k, 4 * N), m.nc = take(&k, 4 * N),
+    m.conv = take(&k, 8 * N);
+    const float *ring = take(&k, NRING * 4 * N), *want = take(&k, 4 * N * T), *cpu = take(&k, 4 * N * T), *last = take(&k, 4 * N);
+    if (k.bad) return 1;
+    hf *x = memalign(128, 2 * D * T), *r = memalign(128, 2 * N * T), *past = memalign(128, 2 * N * (NBACK + T)), *inj = memalign(128, 2 * HS * T);
+    float *now = memalign(128, NRING * 4 * N), *o = memalign(128, 4 * N);
+    if (!x || !r || !past || !inj || !now || !o) return result(&k, 0, "no memory"), 1;
+    memcpy(now, ring, NRING * 4 * N);
+    to_hf(e, x, D * T);
+    // 先に足す y には e を、強さは 1/4 を使い、足すと本物の残差になる値を渡す
+    for (int t = 0; t < T * HS; t++) {
+        inj[t] = (hf) 0.25f;
+        for (int i = 0; i < D; i++) o[i] = res[t * D + i] - 0.25f * (float) x[t / HS * D + i];
+        to_hf(o, r + t * D, D);
+    }
+    hmx_unit_scale(vtcm);
+    Q6_bias_mxmem2_A(vtcm);
+    const DeltaTable tab = delta_table();
+    memset(&team, 0, sizeof team);
+    team.n = 1;
+    ngram_net(&m, x, r, P, T, x, inj, now, s0, s1, past, vtcm + HTP_TILE, &tab, &team, 0);
+    double d = 0, c = 0, a = 0, l = 0, la = 0;
+    for (int t = 0; t < T; t++)
+        for (int s = s0; s < s1; s++) {
+            const size_t at = ((size_t) t * HS + s) * D;
+            to_sf(r + at, o, D);
+            for (int i = 0; i < D; i++) {   // 足した分に対する誤差
+                const double w = want[at + i], added = w - res[at + i];
+                d += (o[i] - w) * (o[i] - w), c += (cpu[at + i] - w) * (cpu[at + i] - w), a += added * added;
+                if (t == T - 1) l += pow(now[(size_t) ((P + t) % NRING) * N + s * D + i] - last[s * D + i], 2), la += pow(last[s * D + i], 2);
+            }
+        }
+    char line[200];
+    snprintf(line, sizeof line, "n-gram history: relative error %.5f", sqrt(l / la));
+    result(&k, sqrt(l / la) < 0.005, line);
+    snprintf(line, sizeof line, "n-gram: %d tokens after %d, residuals %d to %d: error relative to what is added %.5f (the CPU kernels %.5f)", T, P, s0, s1,
+        sqrt(d / a), sqrt(c / a));
+    result(&k, sqrt(d / a) < 0.005, line);   // 入力が 4bit の表の値なので、CPU の 8bit の計算にはほとんど誤差が無い。CPU とは比べない
+    free(x), free(r), free(past), free(inj), free(now), free(o);
+    return k.bad;
+}
+// file: htp_vectors と htp_vectors_* が作ったファイルの中身。先頭の整数が種類。vtcm: 8MB。HMX を使えるようにしてから呼ぶ。合わなければ 1 を返す
 static int htp_check(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
     const int kind = size > 4 ? *(const int32_t *) file : -1;
-    return kind == 0 ? check_moe(file + 4, size - 4, vtcm, log, cap) : kind == 1 ? check_delta(file + 4, size - 4, vtcm, log, cap) : 1;
+    return kind == 0 ? check_moe(file + 4, size - 4, vtcm, log, cap)
+        : kind == 1  ? check_delta(file + 4, size - 4, vtcm, log, cap)
+        : kind == 2  ? check_qsa(file + 4, size - 4, vtcm, log, cap)
+        : kind == 3  ? check_hc(file + 4, size - 4, vtcm, log, cap)
+        : kind == 4  ? check_ngram(file + 4, size - 4, vtcm, log, cap)
+                     : 1;
 }

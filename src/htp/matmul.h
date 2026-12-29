@@ -148,10 +148,12 @@ static inline void scatter_tiles(const uint8_t * tiles, const int16_t * at, cons
 }
 
 // ---- HMX ----
-// 列ごとの倍率 1 と下駄 0。256バイト
+// 列ごとの倍率 1 と下駄 0。その後ろに、結果を 1/64 にするもの。256バイトずつ
 static inline void hmx_unit_scale(uint8_t * p) {
     ((HVX_Vector *) p)[0] = Q6_V_vsplat_R(0x3c00);
     ((HVX_Vector *) p)[1] = Q6_V_vzero();
+    ((HVX_Vector *) p)[2] = Q6_V_vsplat_R(0x2400);
+    ((HVX_Vector *) p)[3] = Q6_V_vzero();
 }
 // 入力の 32個ずつの合計を、行列積で作るための重み 32タイル: タイル t は、列 t だけが 1
 static inline void sum_weights(uint8_t * p) {
