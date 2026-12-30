@@ -22,8 +22,8 @@ typedef struct {
     float beta[DELTA_T / 32][GV][32], dm[DELTA_T / 32][GV][32];   // [32トークンの組][ヘッド][トークン]。dm = 減衰 - 1
 } DeltaGate;
 typedef struct {
-    SiluTable sig, soft, gate;
-} DeltaTable;
+    CurveTable sigmoid, softplus, gate;   // gate: gate_hf の表
+} Curves;
 
 // sigmoid(-a) の近似。a を 0.5 ごとに区切り、番号 i = round(2a) と残り t = 2a - i から、c0 + t * (c1 + t * c2)
 static const uint16_t sigmoid_coef[3][32] = {
@@ -43,7 +43,7 @@ static const uint16_t softplus_coef[3][32] = {
     { 0x27f5, 0x277d, 0x2643, 0x24bf, 0x22af, 0x2076, 0x1dc0, 0x1b3f, 0x187f, 0x1589, 0x12c6, 0x1021, 0x0d06, 0x0a1c, 0x076b, 0x0481, 0x02bb, 0x01a8, 0x0101,
         0x009c, 0x005f, 0x0039, 0x0023, 0x0015, 0x000d, 0x0008, 0x0005, 0x0003, 0x0002, 0x0001, 0x0001, 0x0000 },
 };
-static inline DeltaTable delta_table(void) { return (DeltaTable) { curve_table(sigmoid_coef), curve_table(softplus_coef), gate_table() }; }
+static inline Curves curves(void) { return (Curves) { curve_table(sigmoid_coef), curve_table(softplus_coef), gate_table() }; }
 // ---- 合計と型の変換 ----
 #define SF(q) Q6_Vsf_equals_Vqf32(q)
 #define ADDQ(a, b) Q6_Vqf32_vadd_Vqf32Vqf32(a, b)
@@ -101,7 +101,7 @@ static inline HVX_VectorPair mulw(HVX_Vector a, HVX_Vector b) { return Q6_Wqf32_
 static inline HVX_VectorPair addw(HVX_VectorPair a, HVX_VectorPair b) {
     return Q6_W_vcombine_VV(ADDQ(Q6_V_hi_W(a), Q6_V_hi_W(b)), ADDQ(Q6_V_lo_W(a), Q6_V_lo_W(b)));
 }
-static inline HVX_Vector sigmoid_hf(HVX_Vector x, const SiluTable * s) {
+static inline HVX_Vector sigmoid_hf(HVX_Vector x, const CurveTable * s) {
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), minus = Q6_Vh_vsplat_R(0xbc00);
     const HVX_Vector p = Q6_Vhf_equals_Vqf16(curve_qf16(Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff)), s));
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(x, Q6_V_vzero()), Q6_Vhf_equals_Wqf32(addw(mulw(p, minus), mulw(one, one))), p);
@@ -120,7 +120,7 @@ static inline void tiles_to_rows(const uint8_t * tiles, int gap, int T, hf * row
 
 // ---- 1ヘッド ----
 // h [3 + T][GD]: 先頭の3行は前回までの値。w: 畳み込みの重み [4][GC] の、このヘッドの先頭
-static inline void delta_conv(const hf * h, const hf * w, int T, hf * y, const SiluTable * silu) {
+static inline void delta_conv(const hf * h, const hf * w, int T, hf * y, const CurveTable * silu) {
     HVX_Vector k[4][2], a[3][2];
     for (int i = 0; i < 2; i++) {
         for (int j = 0; j < 4; j++) k[j][i] = LOAD(w + j * GC + i * 64);
@@ -200,16 +200,16 @@ typedef struct {   // delta_block の作業場所。VTCM
 // 状態 S (state_in のタイル) を T (32 まで) トークン分進め、読み出した値 (正規化と z の sigmoid を済ませたもの) を y [T][GD] に書く
 // 最後は必ず S + (S*dm + 積) の順。(S + S*dm) + 積 だと、1 に近い減衰が fp16 の丸めで消える。途中も qf32 で持つ (qf16 は fp16 より粗い)
 static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val, const hf * z, const float * beta, const float * dm, const float * gnorm, int T,
-    hf * y, DeltaWork * w, const SiluTable * sig, Team * team, int id) {
+    hf * y, DeltaWork * w, const CurveTable * gate, Team * team, int id) {
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00), minus = Q6_V_vsplat_R(0x80000000), zero = Q6_V_vzero();
     Slot * read = mul_ask(team, id, (Mul) { g->q, S, w->sq, GT, GT, 2, GT, GT });   // sq と sk
     // R の行を順に作り、k・k と q・k に掛ける。cn: e を解くときの係数 (符号は反対)、c: 出力の係数
-    float D[32], m = 0;
+    float decay[32], m = 0;
     hf cn[32 * 32] __attribute__((aligned(128)));   // 1つずつ読む方の写し (VTCM は1つずつ読むと遅い)
     HVX_Vector R[32], last = zero;
     for (int t = 0; t < 32; t++) {
         if (t < T) {
-            m = m + dm[t] + m * dm[t], D[t] = 1 + m;   // m = D - 1
+            m = m + dm[t] + m * dm[t], decay[t] = 1 + m;   // m = decay - 1
             const HVX_VectorPred on = Q6_Q_vsetq2_R(4 * t + 4), before = Q6_Q_vsetq_R(4 * t);
             last = Q6_V_vmux_QVV(before, SF(Q6_Vqf32_vmpy_VsfVsf(last, splat_sf(1 + dm[t]))), Q6_V_vmux_QVV(on, splat_sf(1), zero));
         }
@@ -232,7 +232,7 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
             tiles_to_rows(w->ce, 1, min_i(T, from + STEP), w->row[1]);
         }
         for (int t = from; t < min_i(T, from + STEP); t++) {
-            const HVX_Vector d = splat_hf(-D[t]), b = splat_sf(beta[t]);
+            const HVX_Vector d = splat_hf(-decay[t]), b = splat_sf(beta[t]);
             const hf *p = w->row[0] + t * GD, *l = w->row[1] + t * GD;
             HVX_VectorPair x0 = addw(mulw(LOAD(val + t * GD), one), mulw(LOAD(p), d)), x1 = addw(mulw(LOAD(val + t * GD + 64), one), mulw(LOAD(p + 64), d));
             if (from) x0 = addw(x0, mulw(LOAD(l), one)), x1 = addw(x1, mulw(LOAD(l + 64), one));
@@ -272,7 +272,7 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
             sq[t] = zero;
             continue;
         }
-        const HVX_Vector d = splat_hf(D[t]);
+        const HVX_Vector d = splat_hf(decay[t]);
         const HVX_VectorPair x0 = addw(mulw(LOAD(w->row[0] + t * GD), d), mulw(LOAD(w->row[1] + t * GD), one)),
                              x1 = addw(mulw(LOAD(w->row[0] + t * GD + 64), d), mulw(LOAD(w->row[1] + t * GD + 64), one));
         HVX_Vector * o = w->o[t];
@@ -287,7 +287,7 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const HVX_Vector a = Q6_Vqf32_vmpy_VsfVsf(MULS(o[2 * i], c), Q6_V_lo_W(gn[i])), b = Q6_Vqf32_vmpy_VsfVsf(MULS(o[2 * i + 1], c), Q6_V_hi_W(gn[i]));
-            y0[i] = mul_hf(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)), gate_hf(LOAD(z + t * GD + i * 64), sig));
+            y0[i] = mul_hf(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)), gate_hf(LOAD(z + t * GD + i * 64), gate));
         }
         STORE(y + t * GD) = y0[0], STORE(y + t * GD + 64) = y0[1];
     }
@@ -304,7 +304,7 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
 // ---- 1層 ----
 // トークンごと、ヘッドごとの beta (書き込みの強さ) と dm (減衰 - 1)。p: 2 * 組の数 タイル、wgt: このスレッドの枠
 static inline void delta_gates(
-    const Delta * m, const uint8_t * act, int T, DeltaGate * g, const DeltaTable * tab, uint8_t * p, uint8_t * wgt, Team * team, int id) {
+    const Delta * m, const uint8_t * act, int T, DeltaGate * g, const Curves * tab, uint8_t * p, uint8_t * wgt, Team * team, int id) {
     const int G = groups_of(T);
     for (int s; (s = grab(team)) < 2;) {
         uint8_t * d = wgt;
@@ -319,11 +319,11 @@ static inline void delta_gates(
     for (int i; (i = grab(team)) < G;) {
         HVX_Vector b[32], d[32];
         for (int t = 0; t < 32; t += 2) {
-            const HVX_VectorPair be = mulw(sigmoid_hf(((const HVX_Vector *) (p + i * HTP_TILE))[t / 2], &tab->sig), one);
+            const HVX_VectorPair be = mulw(sigmoid_hf(((const HVX_Vector *) (p + i * HTP_TILE))[t / 2], &tab->sigmoid), one);
             const HVX_VectorPair al = mulw(((const HVX_Vector *) (p + (G + i) * HTP_TILE))[t / 2], one);
             const HVX_Vector x[2] = { ADDS(SF(Q6_V_lo_W(al)), dt), ADDS(SF(Q6_V_hi_W(al)), dt) };
             // softplus(x) = max(x, 0) + log(1 + exp(-|x|))。x < -4 では、相対誤差を保つために exp(x) の級数で求める
-            const HVX_Vector h = narrow(x[0], x[1]), near = Q6_Vhf_equals_Vqf16(curve_qf16(Q6_V_vand_VV(h, Q6_Vh_vsplat_R(0x7fff)), &tab->soft));
+            const HVX_Vector h = narrow(x[0], x[1]), near = Q6_Vhf_equals_Vqf16(curve_qf16(Q6_V_vand_VV(h, Q6_Vh_vsplat_R(0x7fff)), &tab->softplus));
             const HVX_VectorPair n = mulw(near, one);
             b[t] = SF(Q6_V_lo_W(be)), b[t + 1] = SF(Q6_V_hi_W(be));
             for (int k = 0; k < 2; k++) {
@@ -355,7 +355,7 @@ static inline int delta_tiles(int T, int threads) {
 typedef struct {
     const Delta * m;
     const DeltaGate * gate;
-    const DeltaTable * tab;
+    const Curves * tab;
     hf *state, *hist, *y;
     uint8_t * core;   // [組][CORE_TILES]
     int T, G;
@@ -412,7 +412,7 @@ static inline void then_rows(Slot * s, Team * t) {   // 出力のタイル [2][�
 // 1層分。全スレッドが同じ引数で呼ぶ (id だけが違う)。x [T][D] から、state [GV][GD][GD]、hist [3][GC] (畳み込む前の値。古い順) を T トークン分進め、y [T][D] に書く
 // 照合を短く済ませるため、ヘッドの組 h0〜h1-1 (GK 個のうち) と、出力の 32列ごとの組 s0〜s1-1 (KD 個のうち。偶数) だけを計算できる
 static inline void delta_net(const Delta * m, const hf * x, int T, hf * state, hf * hist, int h0, int h1, int s0, int s1, hf * y, DeltaGate * gate,
-    uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
+    uint8_t * vtcm, const Curves * tab, Team * team, int id) {
     const int G = groups_of(T), n = team->n;
     uint8_t *act = vtcm, *core = act + (size_t) G * ACT_TILES * HTP_TILE, *ones = core + (size_t) G * CORE_TILES * HTP_TILE;
     uint8_t *wgt = ones + (size_t) (32 + id * (SLOTS * SLOT_TILES + RAWS * RAW_TILES + head_tiles(G))) * HTP_TILE, *raw = wgt + SLOTS * SLOT_TILES * HTP_TILE,

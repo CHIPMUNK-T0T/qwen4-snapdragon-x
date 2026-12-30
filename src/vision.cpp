@@ -1,7 +1,8 @@
 #include "vision.hpp"
 #include <wincodec.h>
-#include <propvarutil.h>
+#include <propidl.h>
 #include <bcrypt.h>
+#include <atomic>
 #include <cfloat>
 
 namespace qwen4 {
@@ -354,33 +355,49 @@ Vision::Vision(const std::string & path) {
                 + ((const float *) c.data)[(size_t) o * PIX + i];   // 静止画は同じ絵が2枚続くとみなすので、2枚分の重みを足しておく。[16列の組][PIX][16]
 }
 
-std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::function<void()> & pause) const {
-    const int gh = img.h / PATCH, gw = img.w / PATCH, T = gh * gw;
-    if (img.w % 32 || img.h % 32 || !T) throw std::runtime_error("bad image size");
-    const int P = (T + 7) / 8;
-    std::vector<int> row(T), col(T);
-    // 2×2 のまとまり順
-    {
+// 画像1枚の計算。層の間の値は x [T][VD]。1つのスレッドがいくつかのパッチ [a, b) を受け持ち、重みを通して読む
+struct Vision::Encoder {
+    struct Work {   // スレッドごとの作業領域
+        BatchInput in;
+        std::vector<float> a, b, s, o;
+        std::vector<float16_t> w;
+    };
+    const Vision & v;
+    const Bitmap & img;
+    const int gh = img.h / PATCH, gw = img.w / PATCH, T = gh * gw, P = (T + 7) / 8;
+    std::vector<int> row, col;   // パッチの位置。2×2 のまとまり順
+    std::vector<float> cs;   // 位置ごとの cos と sin
+    std::vector<float> x, att;
+    std::vector<bfloat16_t> q, key;   // [頭][8個の組][dots8x8 の並び]
+    std::vector<float16_t> val;   // [頭][T][72]
+
+    Encoder(const Vision & vision, const Bitmap & image)
+        : v(vision),
+          img(image),
+          row(T),
+          col(T),
+          cs((size_t) std::max(gh, gw) * VHD / 2),
+          x((size_t) T * VD),
+          att(x.size()),
+          q((size_t) P * 8 * VD),
+          key(q.size()),
+          val((size_t) T * VD) {
         int t = 0;
         for (int y = 0; y < gh; y += 2)
-            for (int x = 0; x < gw; x += 2)
+            for (int xx = 0; xx < gw; xx += 2)
                 for (int i = 0; i < 4; i++, t++) {
                     row[t] = y + i / 2;
-                    col[t] = x + i % 2;
+                    col[t] = xx + i % 2;
                 }
+        for (int p = 0; p < std::max(gh, gw); p++)
+            for (int i = 0; i < VHD / 4; i++) {
+                const float a = p * std::pow(10000.0f, -4.0f * i / VHD);
+                cs[(size_t) p * VHD / 2 + i] = std::cos(a);
+                cs[(size_t) p * VHD / 2 + VHD / 4 + i] = std::sin(a);
+            }
     }
-    auto wide = std::make_unique<Pool::Wide>(pool);   // 全部のスレッドを使う。pause の間は戻す
-    // 層の間は [T][VD]。1つのスレッドが B 個のパッチを受け持ち、重みを通して読む
-    const int B = std::clamp(T / (pool.size() * 4) / 16 * 16, 16, 64);
-    std::vector<float> x((size_t) T * VD), att(x.size());
-    std::vector<float> cs((size_t) std::max(gh, gw) * VHD / 2);
-    for (int p = 0; p < std::max(gh, gw); p++)
-        for (int i = 0; i < VHD / 4; i++) {
-            const float a = p * std::pow(10000.0f, -4.0f * i / VHD);
-            cs[(size_t) p * VHD / 2 + i] = std::cos(a);
-            cs[(size_t) p * VHD / 2 + VHD / 4 + i] = std::sin(a);
-        }
-    pool.chunks(T, 4, [&](int a, int) {   // 画素と位置の埋め込み
+    // 4パッチ分の、画素と位置の埋め込み
+    void embed(int a) {
         alignas(64) float px[4][PIX], o[4][16];
         const float * in[4] = { px[0], px[1], px[2], px[3] };
         for (int t = 0; t < 4; t++)
@@ -391,49 +408,35 @@ std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::fu
             }
         for (int c = 0; c < VD; c += 16) {
             memset(o, 0, sizeof(o));
-            gemm4x16(PIX, in, &patch_[(size_t) c * PIX], o[0], 16);
+            gemm4x16(PIX, in, &v.patch_[(size_t) c * PIX], o[0], 16);
             for (int t = 0; t < 4; t++)
-                for (int i = 0; i < 16; i++) x[(size_t) (a + t) * VD + c + i] = o[t][i] + pbias_[c + i];
+                for (int i = 0; i < 16; i++) x[(size_t) (a + t) * VD + c + i] = o[t][i] + v.pbias_[c + i];
         }
         for (int t = a; t < a + 4; t++) {   // 48×48 の表を、端をそろえて線形に伸縮する
             const float fy = gh > 1 ? (float) row[t] * (GRID - 1) / (gh - 1) : 0, fx = gw > 1 ? (float) col[t] * (GRID - 1) / (gw - 1) : 0;
             const int y0 = (int) fy, x0 = (int) fx, y1 = std::min(y0 + 1, GRID - 1), x1 = std::min(x0 + 1, GRID - 1);
             const float dy = fy - y0, dx = fx - x0;
-            const float *p[4] = { &pos_[(size_t) (y0 * GRID + x0) * VD], &pos_[(size_t) (y0 * GRID + x1) * VD], &pos_[(size_t) (y1 * GRID + x0) * VD],
-                &pos_[(size_t) (y1 * GRID + x1) * VD] },
+            const float *p[4] = { &v.pos_[(size_t) (y0 * GRID + x0) * VD], &v.pos_[(size_t) (y0 * GRID + x1) * VD], &v.pos_[(size_t) (y1 * GRID + x0) * VD],
+                &v.pos_[(size_t) (y1 * GRID + x1) * VD] },
                         w[4] = { (1 - dy) * (1 - dx), (1 - dy) * dx, dy * (1 - dx), dy * dx };
             float * o2 = &x[(size_t) t * VD];
             for (int i = 0; i < VD; i++) o2[i] += p[0][i] * w[0] + p[1][i] * w[1] + p[2][i] * w[2] + p[3][i] * w[3];
         }
-    });
-    if (tap) tap("inp_pos_emb", -1, x.data(), (int) x.size());
-    struct Work {
-        BatchInput in;
-        std::vector<float> a, b, s, o;
-        std::vector<float16_t> w;
-    };
-    std::vector<Work> work(pool.size());
-    auto mul = [](Work & k, const Dense & d, const float * f, size_t ld, int n, float * y, size_t yld) {   // y[t] = d * f[t] + 偏り
+    }
+    // y[t] = d * f[t] + 偏り
+    static void mul(Work & k, const Dense & d, const float * f, size_t ld, int n, float * y, size_t yld) {
         k.in.size(d.w.n, n);
         for (int t = 0; t < n; t++) {
             k.in.in[t].set(f + t * ld, d.w.n);
             k.in.in[t].prepare(Q8_0);
         }
         for (int t = 0; t < n; t += 2) k.in.pair(t, Q8_0);
-        mul_tile(d.w, 0, d.w.groups(), k.in.view(), y, yld);
+        mul_groups(d.w, 0, d.w.groups(), k.in.view(), y, yld);
         for (int t = 0; t < n; t++)
             for (int i = 0; i < d.w.m; i++) y[t * yld + i] += d.b[i];
-    };
-    std::vector<bfloat16_t> q((size_t) P * 8 * VD), key(q.size());
-    std::vector<float16_t> val((size_t) T * VD);
-    std::atomic<int> next;   // q, key: [頭][8個の組][dots8x8 の並び]、val: [頭][T][72]
-    auto each = [&](int n, int step, auto && f) {
-        next = 0;
-        pool.run([&](int id) {
-            for (int a; (a = next.fetch_add(step)) < n;) f(work[id], a, std::min(n, a + step));
-        });
-    };
-    auto project = [&](const Block & l, Work & k, int a, int b) {   // q, k, v を作り、位置で回す
+    }
+    // q, k, v を作り、位置で回す
+    void project(const Block & l, Work & k, int a, int b) {
         const int n = b - a;
         k.a.resize((size_t) n * VD);
         k.b.resize((size_t) n * VD * 3);
@@ -459,8 +462,9 @@ std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::fu
                 to_f16(&k.b[(size_t) t * VD * 3 + VD * 2 + h * VHD], &val[((size_t) h * T + g) * VHD], VHD);
             }
         }
-    };
-    auto attend = [&](Work & k, int h, int a, int b) {   // 全パッチ同士の注意
+    }
+    // 頭 h の、全パッチ同士の注意
+    void attend(Work & k, int h, int a, int b) {
         const int n = b - a;
         const size_t W = (size_t) P * 8;
         k.s.resize(QB * W);
@@ -490,8 +494,9 @@ std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::fu
                 mix2(std::min(VW, T - j), w + r * W + j, w + (r + 1) * W + j, &val[((size_t) h * T + j) * VHD], &k.o[(size_t) r * VHD], VHD);
         for (int r = 0; r < n; r++)
             for (int i = 0; i < VHD; i++) att[(size_t) (a + r) * VD + h * VHD + i] = k.o[(size_t) r * VHD + i] / sum[r];
-    };
-    auto feed = [&](const Block & l, Work & k, int a, int b) {
+    }
+    // 注意の出力を足し、MLP に通す
+    void feed(const Block & l, Work & k, int a, int b) {
         const int n = b - a;
         k.a.resize((size_t) n * VD);
         k.b.resize((size_t) n * VFP);
@@ -510,16 +515,43 @@ std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::fu
         mul(k, l.down, k.b.data(), VFP, n, k.a.data(), VD);
         for (int t = 0; t < n; t++)
             for (int i = 0; i < VD; i++) x[(size_t) (a + t) * VD + i] += k.a[(size_t) t * VD + i];
+    }
+    // 2×2 のパッチを1トークンにまとめる。y: [T / 4][VOUT]
+    void merge(Work & k, int a, int b, std::vector<float> & y) const {
+        const int n = b - a;
+        k.a.resize((size_t) n * MD);
+        k.b.resize((size_t) n * MD);
+        for (int t = 0; t < n * 4; t++) layer_norm(&x[(size_t) (a * 4 + t) * VD], v.post_.w, v.post_.b, &k.a[(size_t) t * VD]);
+        mul(k, v.m0_, k.a.data(), MD, n, k.b.data(), MD);
+        for (float & u : k.b) u = 0.5f * u * std::erfc(-u * 0.70710678f);   // ここだけ厳密な GELU (公式と同じ)
+        mul(k, v.m2_, k.b.data(), MD, n, &y[(size_t) a * VOUT], VOUT);
+    }
+};
+
+std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::function<void()> & pause) const {
+    if (img.w % 32 || img.h % 32 || !img.w || !img.h) throw std::runtime_error("bad image size");
+    auto wide = std::make_unique<Pool::Wide>(pool);   // 全部のスレッドを使う。pause の間は戻す
+    Encoder e(*this, img);
+    const int T = e.T, B = std::clamp(T / (pool.size() * 4) / 16 * 16, 16, 64);   // B: 1回に受け持つパッチの数
+    std::vector<Encoder::Work> work(pool.size());
+    std::atomic<int> next;
+    auto each = [&](int n, int step, auto && f) {
+        next = 0;
+        pool.run([&](int id) {
+            for (int a; (a = next.fetch_add(step)) < n;) f(work[id], a, std::min(n, a + step));
+        });
     };
-    each(T, B, [&](Work & k, int a, int b) { project(l_[0], k, a, b); });
+    pool.chunks(T, 4, [&](int a, int) { e.embed(a); });
+    if (tap) tap("inp_pos_emb", -1, e.x.data(), (int) e.x.size());
+    each(T, B, [&](Encoder::Work & k, int a, int b) { e.project(l_[0], k, a, b); });
     for (int il = 0; il < VL; il++) {
         const int qs = (T + QB - 1) / QB;
-        each(VH * qs, 1, [&](Work & k, int i, int) { attend(k, i / qs, i % qs * QB, std::min(T, (i % qs + 1) * QB)); });
-        each(T, B, [&](Work & k, int a, int b) {
-            feed(l_[il], k, a, b);
-            if (il + 1 < VL) project(l_[il + 1], k, a, b);
+        each(VH * qs, 1, [&](Encoder::Work & k, int i, int) { e.attend(k, i / qs, i % qs * QB, std::min(T, (i % qs + 1) * QB)); });
+        each(T, B, [&](Encoder::Work & k, int a, int b) {
+            e.feed(l_[il], k, a, b);
+            if (il + 1 < VL) e.project(l_[il + 1], k, a, b);
         });
-        if (tap) tap("layer_out", il, x.data(), (int) x.size());
+        if (tap) tap("layer_out", il, e.x.data(), (int) e.x.size());
         if (pause) {
             wide.reset();
             pause();
@@ -527,15 +559,7 @@ std::vector<float> Vision::encode(const Bitmap & img, Pool & pool, const std::fu
         }
     }
     std::vector<float> y((size_t) T / 4 * VOUT);
-    each(T / 4, 16, [&](Work & k, int a, int b) {
-        const int n = b - a;
-        k.a.resize((size_t) n * MD);
-        k.b.resize((size_t) n * MD);
-        for (int t = 0; t < n * 4; t++) layer_norm(&x[(size_t) (a * 4 + t) * VD], post_.w, post_.b, &k.a[(size_t) t * VD]);
-        mul(k, m0_, k.a.data(), MD, n, k.b.data(), MD);
-        for (float & v : k.b) v = 0.5f * v * std::erfc(-v * 0.70710678f);   // ここだけ厳密な GELU (公式と同じ)
-        mul(k, m2_, k.b.data(), MD, n, &y[(size_t) a * VOUT], VOUT);
-    });
+    each(T / 4, 16, [&](Encoder::Work & k, int a, int b) { e.merge(k, a, b, y); });
     if (tap) tap("embeddings", -1, y.data(), (int) y.size());
     return y;
 }

@@ -5,20 +5,20 @@
 #include "pack.hpp"
 #include "kv.hpp"
 #include "image.hpp"
-#include <cstdio>
+#include "tokens.hpp"
 #include <functional>
 #include <memory>
+#include <numeric>
 
 namespace qwen4 {
-constexpr int N_LAYER = 40, D = 2048, HC = 4, HCD = HC * D, HC_RANK = 256, N_VOCAB = 248320;
+constexpr int N_LAYER = 40, D = 2048, HC = 4, HCD = HC * D, HC_RANK = 256;
 constexpr int GDN_DIM = 128, GDN_K = 16, GDN_V = 32, GDN_CONV = 4, GDN_QK = GDN_DIM * GDN_K, GDN_VAL = GDN_DIM * GDN_V, GDN_CH = 2 * GDN_QK + GDN_VAL;
 constexpr int HEADS = 16, KV_HEADS = 2, HEAD_DIM = 256, ROT = 64;
 constexpr float ROPE_BASE = 1e7f;
 constexpr int IDX_HEADS = 4, IDX_DIM = 128, POOL = 4, TOP_BLOCKS = 2048 / POOL;
 constexpr int N_EXPERT = 256, N_USED = 8, FF = 512;
-constexpr int PLE_LAYER = 1, PLE_NGRAM = 3, PLE_HEADS = 16, PLE_DIM = 128, PLE_CONV = 4, PLE_HIST = (PLE_CONV - 1) * PLE_NGRAM;
+constexpr int PLE_LAYER = 1, PLE_NGRAM = 3, PLE_HEADS = 16, PLE_DIM = 128, PLE_CONV = 4, PLE_HIST = (PLE_CONV - 1) * PLE_NGRAM, PLE_ROWS = 160003584;
 constexpr float EPS = 1e-6f;
-constexpr bool is_end(int token) { return token == 248046 || token == 248044; }   // <|im_end|> と <|endoftext|>
 // 先読みの層は本体の後ろに置く。SPEC_MAX: 検証で一度に計算するトークン数の上限。RING: 履歴の行数 (先読みが外れて戻る分も残す)
 constexpr int MTP_LAYER = N_LAYER, SPEC_MAX = 8, CONV_RING = 16, PLE_RING = 32;
 constexpr bool is_attn(int il) { return il % 4 == 3 || il == MTP_LAYER; }
@@ -139,13 +139,16 @@ public:
     //   cpu: 作業領域とスレッドを使う部分と、st.pos と st.tokens の更新を、これを通して呼ぶ。CPU で別の会話を生成している間は、その合間に実行すること。残りの部分は同時に動いてよい
     void read_npu(State & st, Npu & npu, const int32_t * add, int count, std::vector<float> * hidden = nullptr, const std::function<void(int)> & progress = {},
         const std::function<void(const std::function<void()> &)> & cpu = {});
-    // 他で計算した本体の残差 h [m][HCD] (位置 st.pos-m から st.pos-1 まで) を使い、MTP 層のキャッシュを作る。その直前まで有効なキャッシュがあれば続ける
-    void warm_mtp(State & st, const float * h, int m, const std::function<void()> & pause = {});
 
     // ---- 生成する (mtp.cpp) ----
+    // 他で計算した本体の残差 h [m][HCD] (位置 st.pos-m から st.pos-1 まで) を使い、MTP 層のキャッシュを作る。その直前まで有効なキャッシュがあれば続ける
+    void warm_mtp(State & st, const float * h, int m, const std::function<void()> & pause = {});
     struct SpecStats {
         int rounds = 0, drafted = 0;
         int hit[SPEC_MAX] = {};   // hit[i]: i+1 個目の先読みまで全部当たった回数
+        int accepted() const { return std::accumulate(hit, hit + SPEC_MAX, 0); }
+        double per_round() const { return rounds ? (double) accepted() / rounds : 0; }
+        double hit_rate(int i) const { return (double) hit[i] / std::max(1, i ? hit[i - 1] : rounds); }   // i 個目まで当たったときに、次も当たる割合
     };
     // 先読み付きで n 個まで生成する。結果は、1トークンずつの生成と同じ列になる
     //   lg: 最後のトークンの logits。draft: 先読み数。0 なら step だけで生成する
@@ -179,7 +182,6 @@ public:
     void accept(State & st, int n, int at = 0);
     const float * hidden() const { return h_.data(); }   // 直前の verify の残差 [T][HCD]
     const float * draft_hidden() const { return mh_.data(); }   // 直前の mtp の最後のトークンの残差 [HCD]
-    void embedding(int32_t token, float * x) const { decode_row(embd_.type, embd_.data + row_bytes(embd_.type, D) * token, x, D); }
     void embed(const State & st, int i, int32_t token, float * x) const;   // 列 i の入力の埋め込み。画像の中なら画像の埋め込み
     const float * logits(const float * res, int T) {
         bsize(T);
@@ -190,18 +192,21 @@ public:
     Prof prof;
 
 private:
+    void embedding(int32_t token, float * x) const { decode_row(embd_.type, embd_.data + row_bytes(embd_.type, D) * token, x, D); }
     // まとめ計算の行 [at, at+T) が受け持つ会話。p0: 最初の行の位置
     struct Span {
         State * st;
         const int32_t * tok;
         int T;
-        int at = 0, p0 = 0, from = 0;
+        int at = 0, p0 = 0, from = 0;   // from: これより前の位置は参照しない (MTP 層のキャッシュが途中から始まるとき)
     };
     int rows(Span * s, int n);
     std::vector<int> own_;   // own_[行] = Span の番号
     std::vector<float> gx_;
     const float * verify(Span * s, int n);
     void mtp(Span * s, int n, const float * h);
+    struct Draft;
+    void propose(const std::vector<Gen *> & g, std::vector<Draft> & tr);
     int choose(Gen & g, const float * x);
     void finish(Gen & g);
     struct Job {
@@ -209,7 +214,12 @@ private:
         const Input * x;
         float * y;
     };
+    // 重みの読み込み
+    class Packer;
     void load(const std::string & path, const Shared & shared, const std::string & mtp);
+    void load_layer(Gguf & g, int il, const Shared & shared, Packer & pack);
+    void load_ngram(Gguf & g, const Shared & shared, Packer & pack);
+    const float * keep(Gguf & g, const std::string & name, int a, int b = 1);
     void mul(std::initializer_list<Job> jobs) { mul(jobs.begin(), (int) jobs.size()); }
     void mul(const Job * jobs, int n);   // 複数の行列積を1回の並列区間でまとめて計算する
     void hc_down(const Hc & h, int T, const View & v, float * lo);   // down が NPU 用の並びのとき

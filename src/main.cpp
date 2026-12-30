@@ -10,7 +10,7 @@
 // 調査用の機能 (--check、--bench、--multi など) は src/probe.cpp
 #include "cli.hpp"
 #include "memory.hpp"
-#include "tokenizer.hpp"
+#include "chat.hpp"
 #include "meter.hpp"
 #include <psapi.h>
 #include <algorithm>
@@ -18,7 +18,6 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
-#include <numeric>
 
 namespace fs = std::filesystem;
 namespace qwen4 {
@@ -187,23 +186,23 @@ static int chat(Session & s, const Tokenizer & t, const ChatFormat & f) {
         const double gen_s = seconds(t0);
         printf("%s\n", u.rest().c_str());
         fflush(stdout);
-        fprintf(stderr, "[%d + %d tokens, first %.2f s, %.1f tok/s, drafts accepted %d/%d, context %d/%d]\n", n, k, read_s, k / gen_s,
-            std::accumulate(ss.hit, ss.hit + SPEC_MAX, 0), ss.drafted, st.pos, o.ctx);
+        fprintf(stderr, "[%d + %d tokens, first %.2f s, %.1f tok/s, drafts accepted %d/%d, context %d/%d]\n", n, k, read_s, k / gen_s, ss.accepted(),
+            ss.drafted, st.pos, o.ctx);
     }
     fflush(stdout);
     return 0;
 }
 
-// 層ごとの途中結果を dump_ref と同じ形式で書く
-static void write_layer(FILE * f, const char * name, int il, const float * x, int c) {
-    std::string s = name;
-    if (il >= 0) s += "-" + std::to_string(il);
-    const uint32_t len = (uint32_t) s.size(), type = 0;
-    const int64_t ne[4] = { c, 1, 1, 1 };
+void write_tensor_head(FILE * f, const std::string & name, int cols, int rows) {
+    const uint32_t len = (uint32_t) name.size(), type = 0;
+    const int64_t ne[4] = { cols, rows, 1, 1 };
     fwrite(&len, 4, 1, f);
-    fwrite(s.data(), 1, len, f);
+    fwrite(name.data(), 1, len, f);
     fwrite(&type, 4, 1, f);
     fwrite(ne, 8, 4, f);
+}
+static void write_layer(FILE * f, const char * name, int il, const float * x, int c) {
+    write_tensor_head(f, il < 0 ? name : name + ("-" + std::to_string(il)), c, 1);
     fwrite(x, 4, (size_t) c, f);
 }
 // 入力を読み終えた時点の状態 (tools/npu/state.py で読む)
@@ -222,19 +221,19 @@ static void write_state(const std::string & path, const State & st) {
         if (is_attn(il)) {
             for (const KvCache * c : { &st.k[il], &st.v[il] })
                 for (int p = 0; p < n; p++)
-                    for (int h = 0; h < 2; h++) {
+                    for (int h = 0; h < KV_HEADS; h++) {
                         float x[KV_DIM];
                         kv_get(c->bits, c->at(h, p), x);
                         fwrite(x, 4, KV_DIM, f);
                     }
             each_part(n / POOL * POOL, [&](int a, int c) { fwrite(st.ip[il].at(a / POOL), 4, (size_t) (c / POOL) * IDX_DIM, f); });
         } else {
-            ring(st.conv[il], 3, CONV_RING, GDN_CH);
+            ring(st.conv[il], GDN_CONV - 1, CONV_RING, GDN_CH);
             const std::vector<float> x(st.s[il].begin(), st.s[il].end());
             fwrite(x.data(), 4, x.size(), f);
         }
     }
-    ring(st.ple, 9, PLE_RING, HCD);
+    ring(st.ple, PLE_HIST, PLE_RING, HCD);
     fclose(f);
 }
 
@@ -290,9 +289,8 @@ static int run(Session & s, const Tokenizer * tk) {
         },
         ss);
     if (o.draft && o.n_gen) {
-        fprintf(stderr, "drafts accepted per round %.2f of %d, position hit rates", ss.rounds ? std::accumulate(ss.hit, ss.hit + SPEC_MAX, 0.0) / ss.rounds : 0,
-            o.draft);
-        for (int i = 0; i < o.draft; i++) fprintf(stderr, " %.0f%%", 100.0 * ss.hit[i] / std::max(1, i ? ss.hit[i - 1] : ss.rounds));
+        fprintf(stderr, "drafts accepted per round %.2f of %d, position hit rates", ss.per_round(), o.draft);
+        for (int i = 0; i < o.draft; i++) fprintf(stderr, " %.0f%%", 100 * ss.hit_rate(i));
         fprintf(stderr, "\n");
     }
     if (tk) printf("%s\n", u.rest().c_str());

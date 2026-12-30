@@ -7,7 +7,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include <arm_neon.h>
 #include <arm_acle.h>
 
 class Pool {

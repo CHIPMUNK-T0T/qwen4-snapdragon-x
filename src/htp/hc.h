@@ -13,7 +13,7 @@ typedef struct {
 typedef struct {
     hf * x;
     const uint8_t * act;
-    const DeltaTable * tab;
+    const Curves * tab;
     int T, G;
 } HcRun;
 static inline int hc_tiles(int T, int threads) { return groups_of(T) * (HN + HS * HO + HR) + HS * KD / 32 + threads * SLOTS * (KD + groups_of(T) * 2 * HS); }
@@ -92,7 +92,7 @@ static inline void hc_pair(hf * res, const hf * y, const hf * inj, int two, cons
 // 64列分の x。s->mul.out は [組][残差][2]。内側の2つの繰り返しを展開し、互いに待たない計算を同じ命令の組に詰める
 static inline void then_mix(Slot * s, Team * t) {
     const HcRun * r = s->h;
-    const SiluTable tab = r->tab->gate;   // 手元に写すと、繰り返しのたびに読み直さない
+    const CurveTable tab = r->tab->gate;   // 手元に写すと、繰り返しのたびに読み直さない
     (void) t;
     for (int g = 0; g < r->G; g++) {
         const HVX_Vector *gate = (const HVX_Vector *) (s->mul.out + g * 2 * HS * HTP_TILE),
@@ -116,7 +116,7 @@ static inline void then_mix(Slot * s, Team * t) {
 // 全スレッドが同じ引数で呼ぶ (id だけが違う)。res [T][4][D] (128の倍数の番地) に、前の層の出力 y [T][D] を inj [T][4] を掛けて足し (y が 0 なら足さない)、
 // 混ぜた x [T][D] と、次に足すときの強さ inj を求める。照合を短く済ませるため、x の 64列ごとの組 c0〜c1-1 (32個のうち) だけを計算できる
 static inline void hc_net(
-    const Hc * h, hf * res, int T, const hf * y, hf * inj, int c0, int c1, hf * x, uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
+    const Hc * h, hf * res, int T, const hf * y, hf * inj, int c0, int c1, hf * x, uint8_t * vtcm, const Curves * tab, Team * team, int id) {
     const int G = groups_of(T), n = team->n;
     uint8_t *act = vtcm, *part = act + (size_t) G * HN * HTP_TILE, *lo = part + G * HS * HO * HTP_TILE, *norm = lo + G * HR * HTP_TILE,
             *room = norm + (HS * KD / 32 + id * SLOTS * (KD + G * 2 * HS)) * HTP_TILE;
@@ -164,7 +164,7 @@ static inline void hc_net(
         }
         for (int k = 0; k < 16 && g * 32 + 2 * k < T; k++) {
             hf e[64] __attribute__((aligned(128)));
-            const HVX_Vector a = sigmoid_hf(v[k], &tab->sig);   // 小さい強さの相対誤差を保つため、整数では求めない
+            const HVX_Vector a = sigmoid_hf(v[k], &tab->sigmoid);   // 小さい強さの相対誤差を保つため、整数では求めない
             *(HVX_Vector *) e = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, a));
             for (int s = 0; s < 2 * HS; s++)
                 if (g * 32 + 2 * k + s % 2 < T) inj[(g * 32 + 2 * k + s % 2) * HS + s / 2] = e[s];

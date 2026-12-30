@@ -4,16 +4,14 @@
 // 正解は倍精度で計算する。Expert は e0 から e1-1 までと共有 Expert だけを足す。比べるために、今の CPU のカーネル (入力を 8bit にする) の値も入れる
 #include "htp_vectors.hpp"
 #include <thread>
-int main(int argc, char ** argv) {
+static int run(char ** argv, int argc) {
     if (argc != 9) return 1;
     using namespace qwen4;
     const Gguf g(argv[1]);
     const std::string p = "blk." + std::string(argv[2]) + ".ffn_";
     const int T = atoi(argv[4]), kinds = atoi(argv[5]), e0 = atoi(argv[6]), e1 = atoi(argv[7]);
     std::vector<float> x((size_t) D * T), real((size_t) D * kinds);
-    FILE * f = fopen(argv[3], "rb");
-    if (!f || fread(real.data(), 4, real.size(), f) != real.size()) return printf("cannot read %s\n", argv[3]), 1;
-    fclose(f);
+    read_floats(argv[3], real);
     std::mt19937 rng(1);
     std::normal_distribution<float> dist;
     for (int i = 0; i < D * T; i++) x[i] = real[(size_t) (i / D % kinds) * D + i % D] * (i / D < kinds ? 1 : 1 + 0.1f * dist(rng));
@@ -54,12 +52,10 @@ int main(int argc, char ** argv) {
         wd[(size_t) t * (N_USED + 1) + N_USED] = 1 / (1 + std::exp(-mul(sg, D, 1, xd[t])[0]));
     }
     std::copy(wd.begin(), wd.end(), w.begin());
-    f = fopen(argv[8], "wb");
-    if (!f) return 1;
-    auto put = [&](const auto & v) { fwrite(v.data(), sizeof(v[0]), v.size(), f); };
-    const int32_t head[4] = { 0, T, e0, e1 };
-    fwrite(head, 4, 4, f);
-    put(x), put(bf), fwrite(sg, 4, D, f), put(used);
+    Out out(argv[8]);
+    const int32_t head[4] = { FILE_MOE, T, e0, e1 };
+    out.put(head, 4);
+    out.put(x), out.put(bf), out.put(sg, D), out.put(used);
     struct Part {   // Expert 1個分の結果
         Bytes q;
         std::vector<int> t;
@@ -97,11 +93,15 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < n; i++) th.emplace_back([&, i] { run(list[at + i], o[i]); });
         for (auto & h : th) h.join();
         for (const Part & p : o) {
-            put(p.q);
+            out.put(p.q);
             for (size_t i = 0; i < p.t.size() * D; i++) yd[p.t[i / D]][i % D] += p.y[i], cpu[(size_t) p.t[i / D] * D + i % D] += p.c[i];
         }
     }
     for (int t = 0; t < T; t++) std::copy(yd[t].begin(), yd[t].end(), &want[(size_t) t * D]);
-    put(id), put(w), put(want), put(cpu);
-    return fclose(f);
+    out.put(id), out.put(w), out.put(want), out.put(cpu);
+    return 0;
+}
+int main(int argc, char ** argv) try { return run(argv, argc); } catch (const std::exception & e) {
+    printf("%s\n", e.what());
+    return 1;
 }

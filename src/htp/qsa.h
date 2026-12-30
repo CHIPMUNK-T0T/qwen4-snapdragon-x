@@ -456,7 +456,7 @@ static inline void chunk_open(const QsaRun * r, int kv, int c, int i, int thread
 }
 
 // ---- 1層 ----
-// VTCM は 8MB のうち、hmx_unit_scale を書いた先頭のタイル以外を全部使う (塊を選ぶときの点数の置き場所。ほかは 3,776 タイルまで)
+// VTCM は 8MB のうち、hmx_unit_scale を書いた先頭のタイル以外を全部使う (塊を選ぶときの点数の置き場所。ほかは 3,648 タイルまで)
 enum { QSA_POOL = SLOTS * UNIT, QSA_TILES = 4095 };
 static inline void qsa_strip(const uint8_t * w, int next, uint8_t * wgt, Mul m, Team * team, int id) {   // 8bit の重みの 32列。next バイト先を頼んでおく
     uint8_t * d = wgt;
@@ -646,7 +646,7 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
 // rot [3 + T][64]: 位置 P - 3 からの回転 (cos 32個、sin 32個)。CPU と同じ値を渡す。vtcm: QSA_TILES タイル。すぐ前に hmx_unit_scale を書いておく
 // 照合を短く済ませるため、ヘッド h0〜h1-1 と、出力の 32列ごとの組 s0〜s1-1 (KD 個のうち。偶数) だけを計算できる
 static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P, int T, QsaState * st, int h0, int h1, int s0, int s1, hf * y, QsaWork * w,
-    uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
+    uint8_t * vtcm, const Curves * tab, Team * team, int id) {
     const int G = groups_of(T), n = team->n;
     uint8_t *act = vtcm, *pool = act + G * KD * HTP_TILE, *wgt = pool + id * QSA_POOL * HTP_TILE, *core = pool + TEAM_MAX * QSA_POOL * HTP_TILE;
     uint8_t *q = core + G * QH * QB * HTP_TILE, *chunk = q + G * QHK * QB * HTP_TILE, *mask = chunk + 2 * CT * (2 * QB + 1) * HTP_TILE;

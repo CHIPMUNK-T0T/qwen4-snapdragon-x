@@ -6,7 +6,6 @@
 
 // data: 重みに見立てる n バイト (メモリ全体から順に読む)。HMX を使う種類は、HMX を確保したスレッドで呼ぶ
 static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t * vtcm) {
-    enum { KD = 64, KF = 16 };
     uint8_t *unit = vtcm, *a = unit + HTP_TILE, *b = a + KD * HTP_TILE, *c = b + KD * HTP_TILE;
     int64_t done = 0;
     size_t at = 0;
@@ -16,7 +15,7 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
         hmx_unit_scale(unit);
         Q6_bias_mxmem2_A(unit);
     }
-    const SiluTable silu = gate_table();
+    const CurveTable silu = gate_table();
     int16_t at_row[128];
     hf w[128];
     for (int i = 0; i < 128; i++) at_row[i] = (int16_t) i, w[i] = 0.125f;

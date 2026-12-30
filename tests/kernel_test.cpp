@@ -1,10 +1,10 @@
-// pack.hpp の計算を、照合済みの1行ずつの計算 (quant.hpp) と標準の数学関数に対して確かめる
-#include "../src/kv.hpp"
-#include "../src/pack.hpp"
-#include "../src/pool.hpp"
-#include "../src/ops.hpp"
-#include "../src/sampler.hpp"
-#include "../src/json.hpp"
+// CPU の計算を、照合済みの1行ずつの計算 (quant.hpp) と標準の数学関数に対して確かめる。KV の並び、メモリの返却、語の選び方、JSON の読み書きも見る
+#include "kv.hpp"
+#include "pack.hpp"
+#include "pool.hpp"
+#include "ops.hpp"
+#include "sampler.hpp"
+#include "json.hpp"
 #include <algorithm>
 #include <numeric>
 #include <optional>
@@ -96,7 +96,7 @@ static bool tile_batch_test(Type type, int n, int T) {
         in.in[i].prepare(type);
     }
     for (int i = 0; i < T; i += 2) in.pair(i, type);
-    mul_tile(a, 0, 2, in.view(), y.data(), M);
+    mul_groups(a, 0, 2, in.view(), y.data(), M);
     for (int i = 0; i < T; i++) {
         for (int g = 0; g < 2; g++) mul_group(a, g, in.in[i], &z[g * 32]);
         ok &= !memcmp(z.data(), &y[(size_t) i * M], M * 4);
@@ -267,7 +267,7 @@ static bool gdn_test(float dm, int n, float beta) {
         same ? "speculative path bit-exact" : "speculative path differs");
     return ok;
 }
-// 乱数で選んだ回数が、定義どおりに求めた確率と合うか (カイ二乗)。JSON は、正しい文章の往復と、壊れた文章を断ること
+// 乱数で選んだ回数が、定義どおりに求めた確率と合うか (カイ二乗)
 static int sampler_test(float temp, int top_k, float top_p) {
     constexpr int N = 1024, R = 50000;
     std::vector<float> x(N);
@@ -321,6 +321,7 @@ static int sampler_test(float temp, int top_k, float top_p) {
     printf("%s sampler T %.1f top_k %d top_p %.2f: %d choices, chi2 %.1f for %d, outside %d\n", ok ? "ok  " : "FAIL", temp, top_k, top_p, m, chi, f, out);
     return !ok;
 }
+// JSON: 正しい文章の往復と、壊れた文章を断ること
 static int json_test() {
     using qwen4::Json;
     int bad = 0;
@@ -464,7 +465,7 @@ int main() {
                     in.in[i].prepare(t);
                 }
                 for (int i = 0; i < T; i += 2) in.pair(i, t);
-                mul_tile(a, 0, m / 4, in.view(), y.data(), m);
+                mul_groups(a, 0, m / 4, in.view(), y.data(), m);
                 bool ok = true;
                 for (int i = 0; i < T; i++) {
                     for (int g = 0; g < m / 4; g++) mul4(a, g, in.in[i], &z[g * 4]);

@@ -12,7 +12,7 @@ fi
 for n in htp_vectors htp_vectors_delta htp_vectors_qsa htp_vectors_hc htp_vectors_ngram; do
   "/c/Program Files/LLVM/bin/clang++.exe" -std=c++20 -O2 -march=armv8.6-a+i8mm+bf16+dotprod+fp16+fp16fml -D_CRT_SECURE_NO_WARNINGS -Isrc tests/$n.cpp -o $O/$n.exe || exit 1
 done
-"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -Wall -Wno-unused-function -Isrc/htp -Itools/htp/device tests/htp_sim.c -lm -o $O/htp_sim.elf || exit 1
+"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -Wall -Werror -Wno-unused-function -Isrc/htp -Itools/htp/device tests/htp_sim.c -lm -o $O/htp_sim.elf || exit 1
 sim() { (cd $O && timeout 100 "../../$H/bin/hexagon-sim.exe" --mv73 --simulated_returnval htp_sim.elf -- "$@" 2>&1 | grep -vE "INFO|^$|T[0-9]:|Done|Total"); }
 rm -f $O/[st][0-9].txt; n=0; for t in "0 36 36 0 14" "20 34 2 0 40" "39 1 1 0 110"; do   # MoE: 層、トークン数、入力の種類、Expert の範囲
   n=$((n + 1)); set -- $t

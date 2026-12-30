@@ -40,9 +40,7 @@ static int run(char ** argv, int argc) {
     const int P = atoi(argv[4]), T = atoi(argv[5]), h0 = atoi(argv[6]), h1 = atoi(argv[7]), s0 = atoi(argv[8]), s1 = atoi(argv[9]), N = P + T;
     constexpr int KVD = KV_HEADS * HEAD_DIM, O = HEADS * HEAD_DIM, RING = IK_RING, IQ = IDX_HEADS * IDX_DIM;
     std::vector<float> x((size_t) D * N);
-    FILE * f = fopen(argv[3], "rb");
-    if (!f || fread(x.data(), 4, x.size(), f) != x.size()) return printf("cannot read %s\n", argv[3]), 1;
-    fclose(f);
+    read_floats(argv[3], x);
     auto weights = [&](const char * n, int in, int out) {
         const Tensor & t = g.get(p + n, in, out);
         if (t.type == Q8_0) return open(t, 0);
@@ -184,26 +182,24 @@ static int run(char ** argv, int argc) {
             other += (int) (right[t].size() - same.size()) / POOL, chosen += TOP_BLOCKS;
         }
     // 書き出し
-    f = fopen(argv[10], "wb");
-    if (!f) return 1;
-    auto put = [&](const void * d, size_t n) { fwrite(d, 1, n, f); };
-    const int32_t head[8] = { 2, P, T, h0, h1, s0, s1, 0 };
-    put(head, sizeof head), put(&x[(size_t) P * D], 4 * (size_t) T * D);
-    for (const Weights * m : { &wq, &wo, &wk, &wv, &wik, &wiq }) put(m->q.data(), m->q.size());
-    put(kn, 4 * HEAD_DIM), put(qn, 4 * HEAD_DIM), put(ikn, 4 * IDX_DIM), put(iqn, 4 * IDX_DIM), put(rot.data(), 4 * rot.size());
+    Out out(argv[10]);
+    const int32_t head[8] = { FILE_QSA, P, T, h0, h1, s0, s1, 0 };
+    out.put(head, 8), out.put(&x[(size_t) P * D], (size_t) T * D);
+    for (const Weights * m : { &wq, &wo, &wk, &wv, &wik, &wiq }) out.put(m->q);
+    out.put(kn, HEAD_DIM), out.put(qn, HEAD_DIM), out.put(ikn, IDX_DIM), out.put(iqn, IDX_DIM), out.put(rot);
     // 状態。P からの分は 0 にしておく
     const Bytes zero(K.row * T, 0);
     for (const KvCache * c : { &K, &V })
         for (int h = 0; h < KV_HEADS; h++) {
-            each_part(P, [&](int a, int n) { put(c->at(h, a), c->row * n); });
-            put(zero.data(), zero.size());
+            each_part(P, [&](int a, int n) { out.put(c->at(h, a), c->row * n); });
+            out.put(zero);
         }
     std::vector<float> start((size_t) N / POOL * IDX_DIM, 0), ring((size_t) RING * IDX_DIM, 0);
     std::copy(ip.begin(), ip.begin() + (size_t) (P / POOL) * IDX_DIM, start.begin());
     for (int t = std::max(0, P - RING); t < P; t++) std::copy(ir[t].begin(), ir[t].end(), &ring[(size_t) (t % RING) * IDX_DIM]);
-    put(start.data(), 4 * start.size()), put(ring.data(), 4 * ring.size());
+    out.put(start), out.put(ring);
     // 正解と、CPU の値。出力、K、V、検索キー
-    put(want.data(), 4 * want.size()), put(cpu.data(), 4 * cpu.size());
+    out.put(want), out.put(cpu);
     for (int cpu_side = 0; cpu_side < 2; cpu_side++) {
         for (int m = 0; m < 2; m++)
             for (int h = 0; h < KV_HEADS; h++)
@@ -211,12 +207,12 @@ static int run(char ** argv, int argc) {
                     float r[HEAD_DIM];
                     if (cpu_side) kv_get(8, (m ? V : K).at(h, t), r);
                     else std::copy_n((m ? vd : kd)[t].begin() + h * HEAD_DIM, HEAD_DIM, r);
-                    put(r, sizeof r);
+                    out.put(r, HEAD_DIM);
                 }
         for (int b = P / POOL; b < N / POOL; b++) {
             float r[IDX_DIM];
             std::copy_n(ipd[b].begin(), IDX_DIM, r);
-            put(cpu_side ? &ip[(size_t) b * IDX_DIM] : r, sizeof r);
+            out.put(cpu_side ? &ip[(size_t) b * IDX_DIM] : r, IDX_DIM);
         }
     }
     // 正解の選択 [T][(N / 4 + 31) / 32]。塊ごとに 1bit。選別しないトークンは 0
@@ -225,8 +221,7 @@ static int run(char ** argv, int argc) {
     for (int t = 0; t < T; t++)
         if ((P + t + 1) / POOL > TOP_BLOCKS)
             for (int i = 0; i < TOP_BLOCKS; i++) bits[(size_t) t * words + right[t][i * POOL] / POOL / 32] |= 1u << (right[t][i * POOL] / POOL % 32);
-    put(bits.data(), 4 * bits.size());
-    fclose(f);
+    out.put(bits);
     printf("from %d, %d tokens; the CPU kernels chose %d of %d blocks differently\n", P, T, other, chosen);
     return 0;
 }

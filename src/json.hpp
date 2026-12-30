@@ -25,6 +25,12 @@ struct Json {
     std::string s;   // NUM のときの s は元の書き方 (大きな整数の桁を失わないため)
     std::vector<Json> a;
     std::vector<std::pair<std::string, Json>> o;
+    static Json text(std::string t) {
+        Json j;
+        j.kind = STR;
+        j.s = std::move(t);
+        return j;
+    }
     // 無いものと null は区別しない (OpenAI の API では、どちらも「指定なし」)
     const Json * find(std::string_view key) const {
         const Json * r = nullptr;
@@ -139,6 +145,7 @@ struct Json {
         }
         return o + "\"";
     }
+    static std::string quote_or_null(std::string_view s) { return s.empty() ? "null" : quote(s); }
 
 private:
     struct Reader {

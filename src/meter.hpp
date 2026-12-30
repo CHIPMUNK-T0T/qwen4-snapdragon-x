@@ -72,7 +72,7 @@ struct Meter {
         return s;
     }
     void start() { a = snap(); }
-    double stop(const char * what, int tokens) {   // 他のプログラムが使ったコア数を返す。1 を超えたら、その値は使わない
+    void stop(const char * what, int tokens) {   // cores other が 1 を超えたら、他のプログラムの影響があるので、その値は使わない
         const Snap b = snap();
         const double s = b.wall - a.wall, own = (b.own - a.own) / s, busy = (b.total - a.total - (b.idle - a.idle)) / s;
         double w[N];
@@ -83,7 +83,6 @@ struct Meter {
         fprintf(stderr, "METER %-4s %5d tokens %7.3f s %7.1f tok/s | SYS %5.1f W PSU %5.1f W CPU %5.1f W | cores own %4.1f other %4.1f | meter %.2f s\n", what,
             tokens, s, tokens / s, w[0], w[1], w[2] + w[3] + w[4], own, busy - own, (b.t[0] - a.t[0]) * 1e-3);
         fflush(stderr);
-        return busy - own;
     }
     void idle(const char * what, int ms) {
         start();

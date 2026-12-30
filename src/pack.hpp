@@ -326,8 +326,12 @@ template <bool Q8, int N> inline void muln_tiled(const uint8_t * w, const Input 
             int32x4_t c[N][4];
             for (auto & q : c)
                 for (auto & v : q) v = vdupq_n_s32(0);
-            PLANE(0, x0, 0, 1)
-            PLANE(1, x0, 2, 3) PLANE(2, x1, 0, 1) PLANE(3, x1, 2, 3) for (int t = 0; t < N; t++) for (int r = 0; r < 4; r++) a[t][R + r] = c[t][r];
+            PLANE(0, x0, 0, 1);
+            PLANE(1, x0, 2, 3);
+            PLANE(2, x1, 0, 1);
+            PLANE(3, x1, 2, 3);
+            for (int t = 0; t < N; t++)
+                for (int r = 0; r < 4; r++) a[t][R + r] = c[t][r];
         }
 #undef PLANE
         for (int r = 0; r < 8; r += 2) {
@@ -374,7 +378,7 @@ inline void mul_group(const Mat & a, int g, const Input & in, float * y) {
     else mul4(a, g, in, y);
 }
 // 行の組 g0..g1-1 と全入力の積。y[t*ld + (g-g0)*rows + r]。入力が L1 (96KB) に収まる本数ずつ処理する
-inline void mul_tile(const Mat & a, int g0, int g1, const View & v, float * y, size_t ld) {
+inline void mul_groups(const Mat & a, int g0, int g1, const View & v, float * y, size_t ld) {
     if (a.type == BF16) {
         for (int g = g0; g < g1; g++)
             for (int t = 0; t < v.T; t += 4) {

@@ -12,9 +12,7 @@ static int run(char ** argv, int argc) {
     const int T = atoi(argv[5]), c0 = atoi(argv[6]), c1 = atoi(argv[7]), W = (c1 - c0) * 64;
     constexpr int S = HC, N = HCD, R = HC_RANK;
     std::vector<float> real((size_t) N * T), res = real, y((size_t) D * T), add((size_t) S * T);
-    FILE * f = fopen(argv[4], "rb");
-    if (!f || fread(real.data(), 4, real.size(), f) != real.size()) return printf("cannot read %s\n", argv[4]), 1;
-    fclose(f);
+    read_floats(argv[4], real);
     const Tensor &td = g.get(p + "_down_inject.weight", N, R + S), &tu = g.get(p + "_up.weight", R, N);
     if (td.type != Q8_0 || tu.type != Q8_0) return printf("unexpected weight type\n"), 1;
     const float * norm = (const float *) g.get(p + "_norm.weight", N).data;
@@ -74,15 +72,12 @@ static int run(char ** argv, int argc) {
             other += (c - v) * (c - v), all += v * v;
         }
     }
-    f = fopen(argv[8], "wb");
-    if (!f) return 1;
-    const int32_t head[8] = { 3, T, c0, c1 };
-    auto put = [&](const auto & v) { fwrite(v.data(), sizeof v[0], v.size(), f); };
-    fwrite(head, 4, 8, f);
-    put(res), put(y), put(add);
-    fwrite(norm, 4, N, f);
-    put(down.q), put(inj), put(up.q), put(real), put(want), put(cpu), put(wa), put(ca);
-    fclose(f);
+    Out out(argv[8]);
+    const int32_t head[8] = { FILE_HC, T, c0, c1 };
+    out.put(head, 8);
+    out.put(res), out.put(y), out.put(add);
+    out.put(norm, N);
+    out.put(down.q), out.put(inj), out.put(up.q), out.put(real), out.put(want), out.put(cpu), out.put(wa), out.put(ca);
     printf("%d tokens; relative error of the CPU kernels %.5f\n", T, std::sqrt(other / all));
     return 0;
 }

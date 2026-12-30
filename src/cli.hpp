@@ -2,6 +2,7 @@
 #pragma once
 #include "server.hpp"
 #include "vision.hpp"
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -46,5 +47,7 @@ struct Session {
     void read(State & s, const int * add, int count);
     void read_npu(State & s, const int * add, int count);   // 文章だけ。先読み層のキャッシュも作る
 };
+// 途中結果のファイルの、行列1つ分の見出し。後ろに float を rows * cols 個書く。llama.cpp 側の tools/ref/dump_ref.cpp と同じ形式で、tools/dump.py で読む
+void write_tensor_head(FILE * f, const std::string & name, int cols, int rows);
 int probe(Session & s);   // 指定された調査用の機能を1つ行い、終了コードを返す。指定が無ければ -1
 }

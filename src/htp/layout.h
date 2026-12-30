@@ -50,13 +50,13 @@ enum {
     LAY_S_PLE = 10 * (3 * LAY_S_SIZE + LAY_S_RING),
     LAY_S_END = LAY_S_PLE + 32 * 8192 * 4,
     LAY_ROW = 272,   // KV の1行 (8bit)
-    LAY_SEG = 5120,   // 1層分が 5.94MB になる。共有メモリは 2MB 単位で取られる
+    LAY_SEG = 5120,   // KV は、QSA の層ごと、LAY_SEG トークンごとに別のメモリ。1つが 5.94MB になる。共有メモリは 2MB 単位で取られる
     LAY_CTX = 1 << 18,   // 会話の長さの上限
     LAY_TOP = 512,   // 参照する塊の数の上限
     LAY_SEGS = (LAY_CTX + LAY_SEG - 1) / LAY_SEG,
+    LAY_SEG_LAYER = LAY_SEG * (4 * LAY_ROW + 128),   // 1つの大きさ。{ K [2][LAY_SEG][行]、V [2][LAY_SEG][行]、塊の検索キー fp32 [LAY_SEG / 4][128] }
 };
+enum { TIME_HC, TIME_DELTA, TIME_QSA, TIME_MOE, TIME_NGRAM, TIME_REST, TIMES };   // q4npu_pass が返す時間の内訳
 static inline int lay_is_qsa(int il) { return il % 4 == 3; }
 static inline int lay_layer_size(int il) { return lay_is_qsa(il) ? LAY_Q_END : LAY_D_END; }
 static inline int lay_state(int il) { return il / 4 * (3 * LAY_S_SIZE + LAY_S_RING) + il % 4 * LAY_S_SIZE; }
-// KV は、QSA の層ごと、LAY_SEG トークンごとに別のメモリ。1つの中は { K [2][LAY_SEG][行]、V [2][LAY_SEG][行]、塊の検索キー fp32 [LAY_SEG / 4][128] }
-static inline int lay_seg_layer(int row) { return LAY_SEG * (4 * row + 128); }

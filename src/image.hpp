@@ -7,7 +7,6 @@
 #include <vector>
 
 namespace qwen4 {
-constexpr int IMAGE_PAD = 248056;   // <|image_pad|>
 // 文章では3つとも同じ
 struct Pos {
     int t, h, w;

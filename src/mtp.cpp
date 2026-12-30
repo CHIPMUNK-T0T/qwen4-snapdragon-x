@@ -48,16 +48,16 @@ void Model::sort_vocab(const std::string & path) {
         }
         kind_[id] = other                                                                         ? 4
             : cjk                                                                                 ? 1
-            : id < 65536 || s.empty() || (s.size() < 4 && (uint8_t) s[0] >= 0x80) || id >= 248044 ? 0
+            : id < 65536 || s.empty() || (s.size() < 4 && (uint8_t) s[0] >= 0x80) || id >= N_TEXT ? 0
             : id < 98304                                                                          ? 2
                                                                                                   : 3;   // 文字の途中で切れた語と制御トークンは 0
     }
     for (int k = 0; k < KINDS; k++) {
-        sect_[k] = (int) (perm_.size() + 3) / 4 * 4;
+        sect_[k] = (int) (perm_.size() + 3) / 4 * 4;   // 境目は4行の組に合わせる
         for (int id = 0; id < N_VOCAB; id++)
             if (kind_[id] == k) perm_.push_back(id);
     }
-    sect_[KINDS] = N_VOCAB;   // 境目は4行の組に合わせる
+    sect_[KINDS] = N_VOCAB;
 }
 // 出力層の積の置き場所。行を種類順に並べたときは raw_ に受けて、by_id で語の番号順に直す
 float * Model::raw_out(float * lg, int T) {
@@ -310,6 +310,58 @@ void Model::finish(Gen & g) {
     g.done = true;
     if (g.ft.size() > 1) mtp(*g.st, g.ft.data(), g.fh.data(), (int) g.ft.size() - 1, 0);
 }
+// 会話ごとの1回分の先読み。t[0] は確定した語、t[1..d] は先読みした語。keep: 確定した分までの、MTP 層のキャッシュの長さ
+struct Model::Draft {
+    int32_t t[SPEC_MAX];
+    int d, keep;
+};
+// 各会話の先読みを d 個ずつ作る。1個目は確定した分のキャッシュの更新を兼ねる。2個目からは MTP 層自身の残差を使う
+void Model::propose(const std::vector<Gen *> & g, std::vector<Draft> & tr) {
+    std::vector<Span> sp;   // 次に MTP 層で計算する分
+    std::vector<int> who, got;   // who: sp の各行の会話の番号
+    std::vector<float> h;
+    std::vector<const State *> sts;
+    int deep = 0;
+    for (int i = 0; i < (int) g.size(); i++) {
+        deep = std::max(deep, tr[i].d);
+        if (!g[i]->draft) continue;
+        sp.push_back({ g[i]->st, g[i]->ft.data(), (int) g[i]->ft.size() });
+        h.insert(h.end(), g[i]->fh.begin(), g[i]->fh.end());
+        who.push_back(i);
+    }
+    for (int k = 0; !sp.empty(); k++) {
+        mtp(sp.data(), (int) sp.size(), h.data());
+        if (!k)
+            for (int i : who) tr[i].keep = g[i]->st->mtp_pos;
+        if (k >= deep) break;
+        std::vector<int> more;   // もう1つ先読みする会話
+        h.clear();
+        for (size_t j = 0; j < who.size(); j++)
+            if (tr[who[j]].d > k) {
+                more.push_back(who[j]);
+                h.insert(h.end(), &mh_[j * HCD], &mh_[j * HCD] + HCD);
+            }
+        mh_ = h;
+        sts.clear();
+        for (int i : more) sts.push_back(g[i]->st);
+        got.resize(more.size());
+        guess(sts.data(), (int) sts.size(), got.data());
+        sp.clear();
+        who.clear();
+        std::vector<float> rest;
+        for (size_t j = 0; j < more.size(); j++) {
+            Draft & x = tr[more[j]];
+            x.t[k + 1] = got[j];
+            if (x.d > k + 1) {
+                who.push_back(more[j]);
+                sp.push_back({ g[more[j]]->st, &x.t[k + 1], 1 });
+                rest.insert(rest.end(), &h[j * HCD], &h[j * HCD] + HCD);
+            }
+        }
+        h = std::move(rest);
+    }
+}
+// 先読み → まとめて検証 → 選んだ語と合う所まで受理
 void Model::round(Gen * const * all, int n) {
     std::vector<Gen *> g;
     for (int i = 0; i < n; i++) {
@@ -326,63 +378,14 @@ void Model::round(Gen * const * all, int n) {
         x.left--;
         return;
     }
-    struct Try {
-        int32_t t[SPEC_MAX];
-        int d, keep;
-    };
-    std::vector<Try> tr((size_t) m);
-    std::vector<Span> sp;
-    std::vector<int> who;
-    std::vector<float> h;
-    std::vector<const State *> sts;
-    std::vector<int> got;
-    int deep = 0;
     prof.start();
+    std::vector<Draft> tr((size_t) m);
     for (int i = 0; i < m; i++) {
-        Gen & x = *g[i];
-        tr[i].t[0] = x.next;
-        tr[i].d = std::min(x.draft, --x.left);
-        deep = std::max(deep, tr[i].d);
-        if (x.draft) {
-            sp.push_back({ x.st, x.ft.data(), (int) x.ft.size() });
-            h.insert(h.end(), x.fh.begin(), x.fh.end());
-            who.push_back(i);
-        }
+        tr[i].t[0] = g[i]->next;
+        tr[i].d = std::min(g[i]->draft, --g[i]->left);
     }
-    // 先読み: 1個目は確定した分のキャッシュの更新を兼ねる。2個目からは MTP 層自身の残差を使う
-    for (int k = 0; !sp.empty(); k++) {
-        mtp(sp.data(), (int) sp.size(), h.data());
-        if (!k)
-            for (int i : who) tr[i].keep = g[i]->st->mtp_pos;
-        if (k >= deep) break;
-        std::vector<int> next;
-        h.clear();
-        for (size_t j = 0; j < who.size(); j++)
-            if (tr[who[j]].d > k) {
-                next.push_back(who[j]);
-                h.insert(h.end(), &mh_[j * HCD], &mh_[j * HCD] + HCD);
-            }
-        mh_ = h;
-        sts.clear();
-        for (int i : next) sts.push_back(g[i]->st);
-        got.resize(next.size());
-        guess(sts.data(), (int) sts.size(), got.data());
-        sp.clear();
-        who.clear();
-        size_t at = 0;
-        std::vector<float> h2;
-        for (size_t j = 0; j < next.size(); j++, at += HCD) {
-            Try & x = tr[next[j]];
-            x.t[k + 1] = got[j];
-            if (x.d > k + 1) {
-                who.push_back(next[j]);
-                sp.push_back({ g[next[j]]->st, &x.t[k + 1], 1 });
-                h2.insert(h2.end(), &h[at], &h[at] + HCD);
-            }
-        }
-        h = std::move(h2);
-    }
-    sp.clear();
+    propose(g, tr);
+    std::vector<Span> sp;
     for (int i = 0; i < m; i++) {
         if (g[i]->draft) g[i]->st->mtp_pos = tr[i].keep;
         sp.push_back({ g[i]->st, tr[i].t, tr[i].d + 1 });
@@ -390,7 +393,7 @@ void Model::round(Gen * const * all, int n) {
     const float * v = verify(sp.data(), m);
     for (int i = 0; i < m; i++) {
         Gen & x = *g[i];
-        const Try & y = tr[i];
+        const Draft & y = tr[i];
         const float * lg = v + (size_t) sp[i].at * N_VOCAB;
         int k = 0;
         bool go = true;

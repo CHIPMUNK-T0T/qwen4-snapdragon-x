@@ -45,4 +45,27 @@ inline std::string utf8_clean(std::string_view s) {
     for (size_t p = 0; p < s.size();) utf8_put(utf8_next(s, p), o);
     return o;
 }
+
+// トークンのバイト列をつなぎ、文字が完成した分だけを返す
+class Utf8Stream {
+public:
+    std::string push(const std::string & b) {
+        s_ += b;
+        size_t p = 0;
+        while (p < s_.size()) {
+            const size_t n = utf8_length(s_[p]);
+            size_t k = 1;
+            while (k < n && p + k < s_.size() && utf8_inside(s_[p + k])) k++;
+            if (k < n && p + k == s_.size()) break;
+            p += k;   // 壊れた並びは、次の文字を巻き込まずに、そこまでを渡す
+        }
+        std::string r = s_.substr(0, p);
+        s_.erase(0, p);
+        return r;
+    }
+    std::string rest() { return std::move(s_); }
+
+private:
+    std::string s_;
+};
 }

@@ -1,11 +1,30 @@
 // NPU のカーネルの正解を作るプログラム (htp_vectors*.cpp) で共通の部分
 #pragma once
 #include "gguf.hpp"
+#include "htp_files.h"
 #include "ops.hpp"
 #include "pack.hpp"
 #include <cstdio>
 #include <random>
 using Bytes = std::vector<uint8_t>;
+static void read_floats(const char * path, std::vector<float> & v) {   // 先頭の v.size() 個
+    FILE * f = fopen(path, "rb");
+    const bool ok = f && fread(v.data(), 4, v.size(), f) == v.size();
+    if (f) fclose(f);
+    if (!ok) throw std::runtime_error(std::string("cannot read ") + path);
+}
+class Out {   // 正解のファイル
+public:
+    explicit Out(const char * path) : f_(fopen(path, "wb")) {
+        if (!f_) throw std::runtime_error(std::string("cannot write ") + path);
+    }
+    ~Out() { fclose(f_); }
+    template <class T> void put(const T * p, size_t n) { fwrite(p, sizeof *p, n, f_); }
+    template <class T> void put(const std::vector<T> & v) { put(v.data(), v.size()); }
+
+private:
+    FILE * f_;
+};
 struct Weights {   // 行列1つ。q: NPU と CPU で共有する並び、f: 1つずつの値 [m][n]
     int n, m;
     Type type;

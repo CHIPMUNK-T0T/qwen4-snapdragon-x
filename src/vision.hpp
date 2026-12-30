@@ -40,6 +40,7 @@ private:
         Norm n1, n2;
         Dense qkv, out, up, down;
     };
+    struct Encoder;
     std::vector<Block> l_;
     Norm post_;
     Dense m0_, m2_;

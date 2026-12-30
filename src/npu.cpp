@@ -1,9 +1,9 @@
 #include "npu.hpp"
 #include "htp_weights.hpp"
 #include "memory.hpp"
+#include "prof.hpp"
 #include "q4npu.h"
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -11,6 +11,7 @@
 #include <thread>
 
 static_assert(LAY_SEG == KV_SEG && LAY_ROW == kv_row_bytes(8) && LAY_TILE4 == TILE_BYTES && LAY_TILE8 == TILE8_BYTES);
+static_assert(std::size(decltype(qwen4::Npu::part_s){}) == TIMES);
 static HMODULE driver;   // libcdsprpc.dll。ドライバーと一緒に入っている
 template <class F> static F entry(const char * name, F) { return (F) (void *) GetProcAddress(driver, name); }
 extern "C" {   // qaic の作った q4npu_stub.c が呼ぶ
@@ -23,8 +24,6 @@ int remote_handle64_close(remote_handle64 h) { return entry("remote_handle64_clo
 }
 
 namespace qwen4 {
-using Clock = std::chrono::steady_clock;
-static double seconds(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 static void check(int r, const char * what) {
     if (!r) return;
     char s[100];
@@ -189,13 +188,13 @@ void Npu::begin(const KvSegments & kv, int n) {
 const float16_t * Npu::pass(int i, int P, int T, bool want) {
     const auto t = Clock::now();
     const NpuInput & x = p_->in[i];
-    uint64 us[7] = {};
+    uint64 us[TIMES + 1] = {};
     check(q4npu_pass(p_->h, P, T, (const uint8_t *) x.emb, T * 2048 * 2, (const uint8_t *) x.words, T * 2048 * 2, (const uint8_t *) x.rot, (3 + T) * 64 * 4,
-              (uint8_t *) p_->res, want ? T * 4 * 2048 * 2 : 0, us, 7),
+              (uint8_t *) p_->res, want ? T * 4 * 2048 * 2 : 0, us, TIMES + 1),
         "pass");
-    check(us[6] != (uint64) (P + T), "pass");   // 失敗しても、戻り値が 0 で届くことがある。最後まで計算したら P + T が入る
+    check(us[TIMES] != (uint64) (P + T), "pass");   // 失敗しても、戻り値が 0 で届くことがある。最後まで計算したら P + T が入る
     pass_s += seconds(t);
-    for (int k = 0; k < 6; k++) part_s[k] += (double) us[k] * 1e-6;
+    for (int k = 0; k < TIMES; k++) part_s[k] += (double) us[k] * 1e-6;
     return want ? p_->res : nullptr;
 }
 void Npu::end() noexcept { q4npu_end(p_->h); }

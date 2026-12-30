@@ -16,9 +16,9 @@ inline float hsum(float32x4_t v) { return vaddvq_f32(v); }
 struct Input {
     int n = 0;
     const float * f = nullptr;
-    std::vector<int8_t> q8, qk;
+    std::vector<int8_t> q8, qk;   // Q8_0 用 (32要素ごと) と Q4_K 用 (256要素ごと)。倍率は d8 と dk
     std::vector<float> d8, dk;
-    std::vector<int16_t> bs;   // Q8_0 用 (32要素ごと) / Q4_K 用 (256要素ごと)
+    std::vector<int16_t> bs;   // qk の 32要素ごとの和
     void set(const float * x, int len) {
         f = x;
         n = len;

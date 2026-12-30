@@ -20,36 +20,33 @@ State::State(int n, int kv_bits)
     }
 }
 
-// 環状の履歴のうち、位置 pos の直前の n 行だけを写す
-static void ring_rows(std::vector<float> & ring, std::vector<float> & rows, int pos, int n, int rows_in_ring, int width, bool save) {
-    if (save) rows.resize((size_t) n * width);
-    for (int i = 0; i < n; i++) {
-        float *r = &ring[(size_t) ((pos - n + i + rows_in_ring) % rows_in_ring) * width], *x = &rows[(size_t) i * width];
-        if (save) memcpy(x, r, (size_t) width * 4);
-        else memcpy(r, x, (size_t) width * 4);
-    }
+// 環状の履歴 (rows_in_ring 行) のうち、位置 pos の直前の n 行だけを写す
+static void save_rows(const std::vector<float> & ring, std::vector<float> & rows, int pos, int n, int rows_in_ring, int width) {
+    rows.resize((size_t) n * width);
+    for (int i = 0; i < n; i++) memcpy(&rows[(size_t) i * width], &ring[(size_t) ((pos - n + i + rows_in_ring) % rows_in_ring) * width], (size_t) width * 4);
 }
-Mark::Mark(const State & c) : pos(c.pos), mtp_pos(c.mtp_pos), mtp_from(c.mtp_from), h_ok(c.h_ok), h(c.h) {
-    if (c.pending) throw std::runtime_error("commit before saving");
-    State & st = const_cast<State &>(c);   // save のときは読むだけ
+static void restore_rows(std::vector<float> & ring, const std::vector<float> & rows, int pos, int n, int rows_in_ring, int width) {
+    for (int i = 0; i < n; i++) memcpy(&ring[(size_t) ((pos - n + i + rows_in_ring) % rows_in_ring) * width], &rows[(size_t) i * width], (size_t) width * 4);
+}
+Mark::Mark(const State & st) : pos(st.pos), mtp_pos(st.mtp_pos), mtp_from(st.mtp_from), h_ok(st.h_ok), h(st.h) {
+    if (st.pending) throw std::runtime_error("commit before saving");
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) ik[il] = st.ik[il];
         else {
             s[il] = st.s[il];
-            ring_rows(st.conv[il], conv[il], pos, GDN_CONV - 1, CONV_RING, GDN_CH, true);
+            save_rows(st.conv[il], conv[il], pos, GDN_CONV - 1, CONV_RING, GDN_CH);
         }
-    ring_rows(st.ple, ple, pos, PLE_HIST, PLE_RING, HCD, true);
+    save_rows(st.ple, ple, pos, PLE_HIST, PLE_RING, HCD);
 }
 void Mark::restore(State & st) const {
     if (st.pos < pos) throw std::runtime_error("cannot go forward");
-    std::vector<float> * w = const_cast<std::vector<float> *>(conv);
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) st.ik[il] = ik[il];
         else {
             st.s[il] = s[il];
-            ring_rows(st.conv[il], w[il], pos, GDN_CONV - 1, CONV_RING, GDN_CH, false);
+            restore_rows(st.conv[il], conv[il], pos, GDN_CONV - 1, CONV_RING, GDN_CH);
         }
-    ring_rows(st.ple, const_cast<std::vector<float> &>(ple), pos, PLE_HIST, PLE_RING, HCD, false);
+    restore_rows(st.ple, ple, pos, PLE_HIST, PLE_RING, HCD);
     st.pos = pos;
     st.tokens.resize((size_t) pos);
     std::erase_if(st.images, [&](const Image & m) { return m.at >= pos; });
@@ -60,17 +57,12 @@ void Mark::restore(State & st) const {
     st.mtp_from = mtp_from;
 }
 
-// 先頭 n トークンの KV と検索キー1層分を、続いた並び k、v、ip との間で写す
-static void copy_kv(State & st, int il, int n, uint8_t * k, uint8_t * v, float * ip, bool save) {
-    const size_t row = st.k[il].row;
-    auto copy = [&](void * kept, void * its, size_t bytes) { save ? memcpy(kept, its, bytes) : memcpy(its, kept, bytes); };
+// 先頭 n トークンの KV と検索キー1層分を、小分けの切れ目ごとに訪ねる。写しの中では、KV は [ヘッド][位置]、検索キーは [塊] の順に続けて並ぶ
+//   kv(ヘッド, 位置, 写しの中のバイト位置, バイト数)、key(塊の番号, 写しの中の要素の位置, 要素数)
+template <class Kv, class Key> static void each_kept(size_t row, int n, Kv kv, Key key) {
     each_part(n, [&](int a, int c) {
-        for (int h = 0; h < KV_HEADS; h++) {
-            const size_t at = row * ((size_t) n * h + a);
-            copy(k + at, st.k[il].at(h, a), row * c);
-            copy(v + at, st.v[il].at(h, a), row * c);
-        }
-        copy(ip + (size_t) (a / POOL) * IDX_DIM, st.ip[il].at(a / POOL), (size_t) (c / POOL) * IDX_DIM * 4);
+        for (int h = 0; h < KV_HEADS; h++) kv(h, a, row * ((size_t) n * h + a), row * c);
+        key(a / POOL, (size_t) (a / POOL) * IDX_DIM, (size_t) (c / POOL) * IDX_DIM);
     });
 }
 Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens.begin() + st.pos) {
@@ -84,7 +76,13 @@ Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens
             k[il].resize(st.k[il].row * (size_t) st.pos * KV_HEADS);
             v[il].resize(k[il].size());
             ip[il].resize((size_t) (st.pos / POOL) * IDX_DIM);
-            copy_kv(const_cast<State &>(st), il, st.pos, k[il].data(), v[il].data(), ip[il].data(), true);   // 読むだけ
+            each_kept(
+                st.k[il].row, st.pos,
+                [&](int head, int a, size_t at, size_t bytes) {
+                    memcpy(&k[il][at], st.k[il].at(head, a), bytes);
+                    memcpy(&v[il][at], st.v[il].at(head, a), bytes);
+                },
+                [&](int block, size_t at, size_t count) { memcpy(ip[il].data() + at, st.ip[il].at(block), count * 4); });
         }
 }
 void Prefix::load(State & st) const {
@@ -93,8 +91,13 @@ void Prefix::load(State & st) const {
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) {
             if (st.k[il].row * tokens.size() * KV_HEADS != k[il].size()) throw std::runtime_error("the prefix has another KV format");
-            copy_kv(st, il, (int) tokens.size(), const_cast<uint8_t *>(k[il].data()), const_cast<uint8_t *>(v[il].data()), const_cast<float *>(ip[il].data()),
-                false);
+            each_kept(
+                st.k[il].row, (int) tokens.size(),
+                [&](int head, int a, size_t at, size_t bytes) {
+                    memcpy(st.k[il].at(head, a), &k[il][at], bytes);
+                    memcpy(st.v[il].at(head, a), &v[il][at], bytes);
+                },
+                [&](int block, size_t at, size_t count) { memcpy(st.ip[il].at(block), ip[il].data() + at, count * 4); });
         }
     st.tokens = tokens;
     st.images = images;
@@ -123,197 +126,227 @@ Model::Model(const std::string & path, int threads, const Shared & shared, const
     load(path, shared, mtp);
 }
 
+// ---- 重みの読み込み ----
+// 64KB ページで確保する。4KB より読み出しが 1〜3% 速く、特別な権限も要らない (使えない環境では普通に確保する)
+static uint8_t * alloc_64k(size_t size) {
+    size = (size + 65535) / 65536 * 65536;
+    using Alloc2 = void *(WINAPI *) (HANDLE, void *, SIZE_T, ULONG, ULONG, void *, ULONG);
+    const auto alloc2 = reinterpret_cast<Alloc2>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
+    void * p = alloc2 ? alloc2(nullptr, nullptr, size, MEM_RESERVE | MEM_COMMIT | 0x20400000 /* MEM_64K_PAGES */, PAGE_READWRITE, nullptr, 0) : nullptr;
+    if (!p) p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) throw std::runtime_error("out of memory");
+    return (uint8_t *) p;
+}
+
+// 行列を計算用の並びに変えて、1つのメモリに詰める。add で場所を決めておき、write でまとめて変換する。元のデータは write まで残しておくこと
+class Model::Packer {
+public:
+    // m: 使う側の行列。続きの Expert のように、場所が計算で分かるものは nullptr。e: Expert の番号。order: 行を並べ替えるときの、元の行の番号
+    void add(Mat * m, const Tensor & t, int e = 0, const int32_t * order = nullptr) {
+        if (t.type == Q4_0 && t.ne[2] != N_EXPERT) return add(m, as_q8(t), e, order);   // 先読み層の Expert 以外の行列。Q8_0 でも値は同じ
+        const int n = (int) t.ne[0], rows = (int) t.ne[1];
+        const Mat a = t.type == Q4_0 ? Mat{ Q4_T, n, rows, nullptr, tile_stride(Q4_T, n) } : Mat{ t.type, n, rows, nullptr, pack_stride(t.type, n) };
+        if (rows % a.rows()) throw std::runtime_error("row count must be a multiple of " + std::to_string(a.rows()));
+        items_.push_back({ a, m, t.data + row_bytes(t.type, n) * rows * e, size_, order });
+        if (m) *m = a;
+        size_ += (a.stride * a.groups() + 63) / 64 * 64;
+    }
+    // 振り分け用の行列は BF16 を F32 に広げて保存されている。下位16bitが全部0なら BF16 に戻しても値は変わらず、読む量が半分になる
+    void add_router(Mat * m, const Tensor & t) {
+        const uint32_t * f = (const uint32_t *) t.data;
+        const size_t n = (size_t) (t.ne[0] * t.ne[1]);
+        uint32_t low = 0;
+        for (size_t i = 0; t.type == F32 && i < n; i++) low |= f[i] & 0xffff;
+        if (t.type != F32 || low) return add(m, t);
+        uint8_t * p = keep(n * 2);
+        for (size_t i = 0; i < n; i++) ((uint16_t *) p)[i] = (uint16_t) (f[i] >> 16);
+        Tensor half = t;
+        half.type = BF16;
+        half.data = p;
+        add(m, half);
+    }
+    size_t size() const { return size_; }
+    void write(Pool & pool, uint8_t * mem) const {
+        for (const Item & x : items_)
+            if (x.out) x.out->p = mem + x.at;
+        struct Part {
+            int i, g0, g1;
+        };
+        std::vector<Part> parts;
+        for (int i = 0; i < (int) items_.size(); i++)
+            for (int a = 0, n = items_[i].m.groups(); a < n; a += 256) parts.push_back({ i, a, std::min(n, a + 256) });
+        pool.chunks((int) parts.size(), 4, [&](int a, int b) {
+            for (int i = a; i < b; i++)
+                for (int g = parts[i].g0; g < parts[i].g1; g++) write_group(items_[parts[i].i], g, mem);
+        });
+    }
+
+private:
+    struct Item {
+        Mat m;
+        Mat * out;
+        const uint8_t * src;
+        size_t at;
+        const int32_t * order;
+    };
+    static void write_group(const Item & x, int g, uint8_t * mem) {
+        const Mat & m = x.m;
+        uint8_t * to = mem + x.at + m.stride * g;
+        if (m.type == Q4_T) return q40_to_q4t(m.n, x.src + row_bytes(Q4_0, m.n) * 32 * g, to);
+        const size_t rb = row_bytes(m.type, m.n);
+        if (x.order) {
+            std::vector<uint8_t> four(rb * 4);
+            for (int r = 0; r < 4; r++) memcpy(&four[rb * r], x.src + rb * x.order[g * 4 + r], rb);
+            return pack4(m.type, m.n, four.data(), to);
+        }
+        const bool hc_up = m.n == HC_RANK && m.m == HCD;   // HC の up は、同じ i の4本分が連続するように行の組を並べ替える
+        pack4(m.type, m.n, x.src + rb * 4 * (hc_up ? g % HC * (D / 4) + g / HC : g), to);
+    }
+    Tensor as_q8(const Tensor & t) {
+        const size_t a = row_bytes(Q4_0, t.ne[0]), b = row_bytes(Q8_0, t.ne[0]);
+        uint8_t * p = keep(b * t.ne[1]);
+        for (int64_t r = 0; r < t.ne[1]; r++) q40_to_q8((int) t.ne[0], t.data + a * r, p + b * r);
+        Tensor w = t;
+        w.type = Q8_0;
+        w.data = p;
+        return w;
+    }
+    uint8_t * keep(size_t bytes) { return made_.emplace_back(bytes).data(); }
+    std::vector<Item> items_;
+    std::vector<std::vector<uint8_t>> made_;   // 変換の途中で作ったデータ
+    size_t size_ = 0;
+};
+
+// NPU と共有するメモリにある重みをそのまま使う。並びが想定どおりかを、元のファイルと数行だけ比べる
+static Mat borrow(const Model::Shared & shared, const std::string & name, const Tensor & t) {
+    const Type y = t.type == Q4_K ? Q4_T : Q8_T;
+    if (t.type != Q4_K && t.type != Q8_0) throw std::runtime_error("cannot share " + name);
+    const Mat m{ y, (int) t.ne[0], (int) t.ne[1], shared(name), tile_stride(y, (int) t.ne[0]) };
+    const int es = (int) t.ne[2];
+    for (int e : { 0, es * 137 / 256, es - 1 })
+        for (int r : { 0, m.m / 2 + 5, m.m - 1 })
+            if (!(y == Q4_T ? same_q4t_row : same_q8t_row)(
+                    m.p + (size_t) LAY_EXPERT * e + m.stride * (r / 32), r % 32, t.data + row_bytes(t.type, m.n) * ((size_t) m.m * e + r), m.n))
+                throw std::runtime_error("unexpected NPU weight layout: " + name);
+    return m;
+}
+// 小さな重みは F32 のまま写しておく
+const float * Model::keep(Gguf & g, const std::string & name, int a, int b) {
+    const Tensor & t = g.get(name, a, b);
+    if (t.type != F32) throw std::runtime_error("expected F32: " + name);
+    return small_.emplace_back((const float *) t.data, (const float *) t.data + (size_t) a * b).data();
+}
+
 // 重みを計算用の並びに変換して専用のメモリに置く。元ファイルのマップは、変換が終わったら閉じる
 void Model::load(const std::string & path, const Shared & shared, const std::string & mtp) {
     Gguf g(path);
     std::unique_ptr<Gguf> gm;
+    Packer pack;
+    for (int il = 0; il < N_LAYER; il++) load_layer(g, il, shared, pack);
     if (!mtp.empty()) {
         gm = std::make_unique<Gguf>(mtp);
         mtp_on_ = true;
-    }
-    std::vector<std::vector<uint8_t>> wide;
-    struct Copy {
-        Mat * m;
-        const uint8_t * src;
-        size_t off;
-        bool hc = false;
-        const int32_t * rows = nullptr;
-    };
-    std::vector<Copy> todo;
-    size_t size = 0;
-    std::vector<Mat> experts;
-    experts.reserve((N_LAYER + 1) * N_EXPERT * 3);
-    Gguf * src = &g;
-    auto place_ = [&](Mat & m, const Tensor & t, int e = 0) {
-        m.type = t.type;
-        m.n = (int) t.ne[0];
-        m.m = (int) t.ne[1];
-        m.stride = pack_stride(t.type, m.n);
-        if (m.m % 4) throw std::runtime_error("row count must be a multiple of 4");
-        todo.push_back({ &m, t.data + row_bytes(t.type, m.n) * m.m * e, size });
-        size += (m.stride * m.groups() + 63) / 64 * 64;
-    };
-    auto place = [&](Mat & m, const Tensor & t, int e = 0) {
-        if (t.type == Q4_0 && t.ne[2] == N_EXPERT) {   // MTP の Expert
-            m = { Q4_T, (int) t.ne[0], (int) t.ne[1], nullptr, (size_t) t.ne[0] / 32 * TILE_BYTES };
-            todo.push_back({ &m, t.data + row_bytes(Q4_0, m.n) * m.m * e, size });
-            size += (m.stride * m.groups() + 63) / 64 * 64;
-            return;
-        }
-        if (t.type == Q4_0) {   // MTP のその他の行列。Q8_0 でも値は同じ
-            Tensor w = t;
-            const size_t a = row_bytes(Q4_0, t.ne[0]), b = row_bytes(Q8_0, t.ne[0]);
-            wide.emplace_back(b * t.ne[1]);
-            for (int64_t r = 0; r < t.ne[1]; r++) q40_to_q8((int) t.ne[0], t.data + a * r, wide.back().data() + b * r);
-            w.type = Q8_0;
-            w.data = wide.back().data();
-            place_(m, w);
-            return;
-        }
-        place_(m, t, e);
-    };
-    auto keep = [&](const std::string & n, int a, int b = 1) {
-        const Tensor & t = src->get(n, a, b);
-        if (t.type != F32) throw std::runtime_error("expected F32: " + n);
-        small_.emplace_back((const float *) t.data, (const float *) t.data + (size_t) a * b);
-        return (const float *) small_.back().data();
-    };
-    // NPU と共有するメモリにある重みをそのまま使う。並びが想定どおりかを、元のファイルと数行だけ比べる
-    auto borrow = [&](Mat & m, const std::string & name, const Tensor & t) {
-        const Type y = t.type == Q4_K ? Q4_T : Q8_T;
-        if (t.type != Q4_K && t.type != Q8_0) throw std::runtime_error("cannot share " + name);
-        m = { y, (int) t.ne[0], (int) t.ne[1], shared(name), tile_stride(y, (int) t.ne[0]) };
-        const int es = (int) t.ne[2];
-        for (int e : { 0, es * 137 / 256, es - 1 })
-            for (int r : { 0, m.m / 2 + 5, m.m - 1 })
-                if (!(y == Q4_T ? same_q4t_row : same_q8t_row)(
-                        m.p + (size_t) LAY_EXPERT * e + m.stride * (r / 32), r % 32, t.data + row_bytes(t.type, m.n) * ((size_t) m.m * e + r), m.n))
-                    throw std::runtime_error("unexpected NPU weight layout: " + name);
-    };
-    std::vector<std::vector<uint16_t>> routers;
-    routers.reserve(N_LAYER + 1);
-    small_.reserve(1024);
-    for (int il = 0; il < N_LAYER + (gm ? 1 : 0); il++) {
-        src = il == MTP_LAYER ? gm.get() : &g;
-        Gguf & g = *src;
-        const std::string p = "blk." + std::to_string(il) + ".";
-        Layer & l = l_[il];
-        const bool share = shared && il != MTP_LAYER;
-        auto w = [&](Mat & m, const char * n, int a, int b, int rows = 0) {   // rows: 先頭のこの行数だけ
-            Tensor t = g.get(p + n + ".weight", a, b);
-            if (rows) t.ne[1] = rows;
-            if (share && (t.type == Q4_K || t.type == Q8_0)) borrow(m, p + n + ".weight", t);
-            else place(m, t);
-        };
-        auto down = [&](Hc & h, const char * n) {
-            w(h.down, n, HCD, HC_RANK + HC, share ? HC_RANK : 0);
-            if (h.down.tiled()) {
-                Tensor t = g.get(p + n + ".weight", HCD, HC_RANK + HC);
-                t.data += row_bytes(t.type, HCD) * HC_RANK;
-                t.ne[1] = HC;
-                place(h.inj, t);
-            }
-        };
-        l.hc_attn.norm = keep(p + "hc_attn_norm.weight", HCD);
-        down(l.hc_attn, "hc_attn_down_inject");
-        w(l.hc_attn.up, "hc_attn_up", HC_RANK, HCD);
-        if (is_attn(il)) {
-            w(l.q, "attn_q", D, HEADS * HEAD_DIM * 2);
-            w(l.k, "attn_k", D, KV_HEADS * HEAD_DIM);
-            w(l.v, "attn_v", D, KV_HEADS * HEAD_DIM);
-            w(l.ik, "indexer.k_proj", D, IDX_DIM);
-            w(l.iq, "indexer.q_proj", D, IDX_HEADS * IDX_DIM);
-            w(l.o, "attn_output", HEADS * HEAD_DIM, D);
-            l.qn = keep(p + "attn_q_norm.weight", HEAD_DIM);
-            l.kn = keep(p + "attn_k_norm.weight", HEAD_DIM);
-            l.iqn = keep(p + "indexer.q_norm.weight", IDX_DIM);
-            l.ikn = keep(p + "indexer.k_norm.weight", IDX_DIM);
-        } else {
-            w(l.qkvz, "attn_qkv_gate", D, GDN_CH + GDN_VAL);
-            w(l.ba, "ssm_beta_alpha", D, 2 * GDN_V);
-            w(l.out, "ssm_out", GDN_VAL, D);
-            l.conv = keep(p + "ssm_conv1d.weight", GDN_CONV, GDN_CH);
-            l.dt = keep(p + "ssm_dt.bias", GDN_V);
-            l.a = keep(p + "ssm_a", GDN_V);
-            l.gnorm = keep(p + "ssm_norm.weight", GDN_DIM);
-        }
-        l.hc_ffn.norm = keep(p + "hc_ffn_norm.weight", HCD);
-        down(l.hc_ffn, "hc_ffn_down_inject");
-        w(l.hc_ffn.up, "hc_ffn_up", HC_RANK, HCD);
-        // 振り分け用の行列は BF16 を F32 に広げて保存されている。下位16bitが全部0なら BF16 に戻しても値は変わらず、読む量が半分になる
-        Tensor rt = g.get(p + "ffn_gate_inp.weight", D, N_EXPERT);
-        const uint32_t * f = (const uint32_t *) rt.data;
-        uint32_t low = 0;
-        for (int i = 0; i < D * N_EXPERT; i++) low |= f[i] & 0xffff;
-        if (rt.type == F32 && !low) {
-            routers.emplace_back(D * N_EXPERT);
-            for (int i = 0; i < D * N_EXPERT; i++) routers.back()[i] = (uint16_t) (f[i] >> 16);
-            rt.type = BF16;
-            rt.data = (const uint8_t *) routers.back().data();
-        }
-        place(l.router, rt);
-        l.srouter = keep(p + "ffn_gate_inp_shexp.weight", D);
-        w(l.sgate, "ffn_gate_shexp", D, FF);
-        w(l.sup, "ffn_up_shexp", D, FF);
-        w(l.sdown, "ffn_down_shexp", FF, D);
-        const Tensor &eg = g.get(p + "ffn_gate_exps.weight", D, FF, N_EXPERT), &eu = g.get(p + "ffn_up_exps.weight", D, FF, N_EXPERT),
-                     &ed = g.get(p + "ffn_down_exps.weight", FF, D, N_EXPERT);
-        if (share) {
-            borrow(l.gate, p + "ffn_gate_exps.weight", eg);
-            borrow(l.up, p + "ffn_up_exps.weight", eu);
-            borrow(l.down, p + "ffn_down_exps.weight", ed);
-            l.expert_stride = LAY_EXPERT;
-            continue;
-        }
-        const size_t base = size;
-        place(l.gate, eg);
-        place(l.up, eu);
-        place(l.down, ed);
-        l.expert_stride = size - base;
-        for (int e = 1; e < N_EXPERT; e++)
-            for (const Tensor * t : { &eg, &eu, &ed }) {
-                experts.emplace_back();
-                place(experts.back(), *t, e);
-            }
-    }
-    if (gm) {
+        load_layer(*gm, MTP_LAYER, {}, pack);
         const std::string p = "blk.40.nextn.";
-        Gguf & g = *gm;
-        src = &g;
-        enorm_ = keep(p + "enorm.weight", D);
-        hnorm_ = keep(p + "hnorm.weight", HCD);
-        mhead_.norm = keep(p + "hc_head_norm.weight", HCD);
-        place(eh_, g.get(p + "eh_proj.weight", 2 * D, D));
-        place(mhead_.down, g.get(p + "hc_head_down.weight", HCD, HC_RANK));
-        place(mhead_.up, g.get(p + "hc_head_up.weight", HC_RANK, HCD));
-    }
-    src = &g;
-    head_.norm = keep("output_hc_norm.weight", HCD);
-    place(head_.down, g.get("output_hc_down.weight", HCD, HC_RANK));
-    place(head_.up, g.get("output_hc_up.weight", HC_RANK, HCD));
-    place(output_, g.get("output.weight", D, N_VOCAB));
-    if (mtp_on_) {
+        enorm_ = keep(*gm, p + "enorm.weight", D);
+        hnorm_ = keep(*gm, p + "hnorm.weight", HCD);
+        mhead_.norm = keep(*gm, p + "hc_head_norm.weight", HCD);
+        pack.add(&eh_, gm->get(p + "eh_proj.weight", 2 * D, D));
+        pack.add(&mhead_.down, gm->get(p + "hc_head_down.weight", HCD, HC_RANK));
+        pack.add(&mhead_.up, gm->get(p + "hc_head_up.weight", HC_RANK, HCD));
         sort_vocab(path);
-        todo.back().rows = perm_.data();
     }
-    {
-        const Tensor &k = g.get("blk.1.ple_key.weight", PLE_HEADS * PLE_DIM, HCD), &v = g.get("blk.1.ple_value.weight", PLE_HEADS * PLE_DIM, D);
-        if (shared) {
-            borrow(ple_key_, "blk.1.ple_key.weight", k);
-            borrow(ple_val_, "blk.1.ple_value.weight", v);
-        } else {
-            place(ple_key_, k);
-            place(ple_val_, v);
+    head_.norm = keep(g, "output_hc_norm.weight", HCD);
+    pack.add(&head_.down, g.get("output_hc_down.weight", HCD, HC_RANK));
+    pack.add(&head_.up, g.get("output_hc_up.weight", HC_RANK, HCD));
+    pack.add(&output_, g.get("output.weight", D, N_VOCAB), 0, mtp_on_ ? perm_.data() : nullptr);
+    load_ngram(g, shared, pack);
+    embd_ = g_.get("token_embd.weight", D, N_VOCAB);
+    arena_ = { alloc_64k(pack.size()), [](uint8_t * p) { VirtualFree(p, 0, MEM_RELEASE); } };
+    pack.write(pool_, arena_.get());
+}
+void Model::load_layer(Gguf & g, int il, const Shared & shared, Packer & pack) {
+    const std::string p = "blk." + std::to_string(il) + ".";
+    Layer & l = l_[il];
+    auto w = [&](Mat & m, const char * n, int a, int b, int rows = 0) {   // rows: 先頭のこの行数だけ
+        Tensor t = g.get(p + n + ".weight", a, b);
+        if (rows) t.ne[1] = rows;
+        if (shared && (t.type == Q4_K || t.type == Q8_0)) m = borrow(shared, p + n + ".weight", t);
+        else pack.add(&m, t);
+    };
+    auto down = [&](Hc & h, const char * n) {
+        w(h.down, n, HCD, HC_RANK + HC, shared ? HC_RANK : 0);
+        if (h.down.tiled()) {
+            Tensor t = g.get(p + n + ".weight", HCD, HC_RANK + HC);
+            t.data += row_bytes(t.type, HCD) * HC_RANK;
+            t.ne[1] = HC;
+            pack.add(&h.inj, t);
         }
+    };
+    l.hc_attn.norm = keep(g, p + "hc_attn_norm.weight", HCD);
+    down(l.hc_attn, "hc_attn_down_inject");
+    w(l.hc_attn.up, "hc_attn_up", HC_RANK, HCD);
+    if (is_attn(il)) {
+        w(l.q, "attn_q", D, HEADS * HEAD_DIM * 2);
+        w(l.k, "attn_k", D, KV_HEADS * HEAD_DIM);
+        w(l.v, "attn_v", D, KV_HEADS * HEAD_DIM);
+        w(l.ik, "indexer.k_proj", D, IDX_DIM);
+        w(l.iq, "indexer.q_proj", D, IDX_HEADS * IDX_DIM);
+        w(l.o, "attn_output", HEADS * HEAD_DIM, D);
+        l.qn = keep(g, p + "attn_q_norm.weight", HEAD_DIM);
+        l.kn = keep(g, p + "attn_k_norm.weight", HEAD_DIM);
+        l.iqn = keep(g, p + "indexer.q_norm.weight", IDX_DIM);
+        l.ikn = keep(g, p + "indexer.k_norm.weight", IDX_DIM);
+    } else {
+        w(l.qkvz, "attn_qkv_gate", D, GDN_CH + GDN_VAL);
+        w(l.ba, "ssm_beta_alpha", D, 2 * GDN_V);
+        w(l.out, "ssm_out", GDN_VAL, D);
+        l.conv = keep(g, p + "ssm_conv1d.weight", GDN_CONV, GDN_CH);
+        l.dt = keep(g, p + "ssm_dt.bias", GDN_V);
+        l.a = keep(g, p + "ssm_a", GDN_V);
+        l.gnorm = keep(g, p + "ssm_norm.weight", GDN_DIM);
     }
-    ple_nk_ = keep("blk.1.ple_norm_key.weight", HCD);
-    ple_nq_ = keep("blk.1.ple_norm_query.weight", HCD);
-    ple_nc_ = keep("blk.1.ple_norm_conv.weight", HCD);
+    l.hc_ffn.norm = keep(g, p + "hc_ffn_norm.weight", HCD);
+    down(l.hc_ffn, "hc_ffn_down_inject");
+    w(l.hc_ffn.up, "hc_ffn_up", HC_RANK, HCD);
+    pack.add_router(&l.router, g.get(p + "ffn_gate_inp.weight", D, N_EXPERT));
+    l.srouter = keep(g, p + "ffn_gate_inp_shexp.weight", D);
+    w(l.sgate, "ffn_gate_shexp", D, FF);
+    w(l.sup, "ffn_up_shexp", D, FF);
+    w(l.sdown, "ffn_down_shexp", FF, D);
+    const std::string gate = p + "ffn_gate_exps.weight", up = p + "ffn_up_exps.weight", down_name = p + "ffn_down_exps.weight";
+    const Tensor &eg = g.get(gate, D, FF, N_EXPERT), &eu = g.get(up, D, FF, N_EXPERT), &ed = g.get(down_name, FF, D, N_EXPERT);
+    if (shared) {
+        l.gate = borrow(shared, gate, eg);
+        l.up = borrow(shared, up, eu);
+        l.down = borrow(shared, down_name, ed);
+        l.expert_stride = LAY_EXPERT;
+        return;
+    }
+    const size_t base = pack.size();
+    pack.add(&l.gate, eg);
+    pack.add(&l.up, eu);
+    pack.add(&l.down, ed);
+    l.expert_stride = pack.size() - base;
+    for (int e = 1; e < N_EXPERT; e++)
+        for (const Tensor * t : { &eg, &eu, &ed }) pack.add(nullptr, *t, e);
+}
+void Model::load_ngram(Gguf & g, const Shared & shared, Packer & pack) {
+    auto w = [&](Mat & m, const char * name, int rows) {
+        const Tensor & t = g.get(name, PLE_HEADS * PLE_DIM, rows);
+        if (shared) m = borrow(shared, name, t);
+        else pack.add(&m, t);
+    };
+    w(ple_key_, "blk.1.ple_key.weight", HCD);
+    w(ple_val_, "blk.1.ple_value.weight", D);
+    ple_nk_ = keep(g, "blk.1.ple_norm_key.weight", HCD);
+    ple_nq_ = keep(g, "blk.1.ple_norm_query.weight", HCD);
+    ple_nc_ = keep(g, "blk.1.ple_norm_conv.weight", HCD);
     const Tensor & c = g.get("blk.1.ple_conv1d.weight", PLE_CONV, HCD);
     if (c.type != BF16) throw std::runtime_error("expected BF16: ple_conv1d");
     ple_w_.resize(PLE_CONV * HCD);
     for (size_t i = 0; i < ple_w_.size(); i++) {
-        uint32_t b = (uint32_t) ((const uint16_t *) c.data)[i] << 16;
+        const uint32_t b = (uint32_t) ((const uint16_t *) c.data)[i] << 16;
         memcpy(&ple_w_[i], &b, 4);
     }
     mult_ = g.ints("qwen4exp.ple.layer_multipliers");
@@ -321,47 +354,12 @@ void Model::load(const std::string & path, const Shared & shared, const std::str
     size_ = g.ints("qwen4exp.ple.head_vocab_sizes");
     eos_ = g.ints("qwen4exp.ple.eos_token_id")[0];
     if (mult_.size() != PLE_NGRAM || off_.size() != PLE_HEADS || size_.size() != PLE_HEADS) throw std::runtime_error("unexpected n-gram table layout");
-    embd_ = g_.get("token_embd.weight", D, N_VOCAB);
-    table_ = g_.get("per_layer_token_embd.weight", PLE_DIM, 160003584);
+    table_ = g_.get("per_layer_token_embd.weight", PLE_DIM, PLE_ROWS);
     for (int h = 0; h < PLE_HEADS; h++)
         if (off_[h] + size_[h] > table_.ne[1]) throw std::runtime_error("n-gram table is too small");
-
-    // 64KB ページで確保する。4KB より読み出しが 1〜3% 速く、特別な権限も要らない (使えない環境では普通に確保する)
-    size = (size + 65535) / 65536 * 65536;
-    using Alloc2 = void *(WINAPI *) (HANDLE, void *, SIZE_T, ULONG, ULONG, void *, ULONG);
-    auto alloc2 = reinterpret_cast<Alloc2>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
-    auto * mem =
-        alloc2 ? (uint8_t *) alloc2(nullptr, nullptr, size, MEM_RESERVE | MEM_COMMIT | 0x20400000 /* MEM_64K_PAGES */, PAGE_READWRITE, nullptr, 0) : nullptr;
-    if (!mem) mem = (uint8_t *) VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!mem) throw std::runtime_error("out of memory");
-    arena_ = { mem, [](uint8_t * p) { VirtualFree(p, 0, MEM_RELEASE); } };
-    // HC の up は、同じ i の4本分が連続するように行の組を並べ替える
-    for (Copy & x : todo) {
-        x.m->p = mem + x.off;
-        x.hc = x.m->n == HC_RANK && x.m->m == HCD;
-    }
-    struct Part {
-        int i, g0, g1;
-    };
-    std::vector<Part> parts;
-    for (int i = 0; i < (int) todo.size(); i++)
-        for (int a = 0, n = todo[i].m->groups(); a < n; a += 256) parts.push_back({ i, a, std::min(n, a + 256) });
-    pool_.chunks((int) parts.size(), 4, [&](int a, int b) {
-        for (int i = a; i < b; i++) {
-            const Copy & x = todo[parts[i].i];
-            const Mat & m = *x.m;
-            for (int k = parts[i].g0; k < parts[i].g1; k++)
-                if (m.type == Q4_T) q40_to_q4t(m.n, x.src + row_bytes(Q4_0, m.n) * 32 * k, mem + x.off + m.stride * k);
-                else if (x.rows) {
-                    const size_t rb = row_bytes(m.type, m.n);
-                    std::vector<uint8_t> four(rb * 4);
-                    for (int r = 0; r < 4; r++) memcpy(&four[rb * r], x.src + rb * x.rows[k * 4 + r], rb);
-                    pack4(m.type, m.n, four.data(), mem + x.off + m.stride * k);
-                } else pack4(m.type, m.n, x.src + row_bytes(m.type, m.n) * 4 * (x.hc ? k % HC * (D / 4) + k / HC : k), mem + x.off + m.stride * k);
-        }
-    });
 }
 
+// ---- 1トークンずつの計算 ----
 void Model::mul(const Job * jobs, int n) {
     constexpr int CHUNK = 128 << 10;   // 1回に受け持つ重みのバイト数。実測では 64KB や 256KB より速い
     tasks_.clear();
@@ -388,7 +386,7 @@ void Model::hc_down(const Hc & h, int T, const View & v, float * lo) {
         for (int i = a; i < b; i++) {
             if (i == G * HC) {
                 if (T == 1) mul4(h.inj, 0, *v.in[0], lo + HC_RANK);
-                else mul_tile(h.inj, 0, 1, v, lo + HC_RANK, L);
+                else mul_groups(h.inj, 0, 1, v, lo + HC_RANK, L);
                 continue;
             }
             const int g = i / HC, s = i % HC;

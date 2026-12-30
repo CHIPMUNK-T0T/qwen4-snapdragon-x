@@ -2,6 +2,7 @@
 //         host <libcdsprpc.dll> <NPU のプログラムのフォルダー> --layer <1層分の全部の重みが入ったファイル>   (MoE、DeltaNet、QSA、Hyper-Connections の1層分の速さ、電力、精度)
 // 自作のプログラムを開き、照合し、部品ごとの速さと電力を測る。署名したカタログ (.cat) が無いと、open が 0x80000406 で断られる
 #include "meter.hpp"
+#include "htp_files.h"
 #include "q4npu.h"
 #include "work_kinds.h"
 #include <algorithm>
@@ -40,6 +41,7 @@ static const Kind kinds[] = {
     { W_DELTA_CORE, 1, "DeltaNet state update, 1 thread", "k token heads/s", 1e-3, 0 },
 };
 typedef void * (*Alloc)(int, uint32_t, int);
+typedef void (*Release)(void *);
 // MoE の出力を正解と比べる。正解と違う Expert を選んだトークンは分けて見る。CPU の値は、正解の Expert と重みを使って計算したもの
 static int moe_error(const __fp16 * y, const float * x, const float * want, const float * cpu, int T) {
     const int N = T * 2048;
@@ -100,17 +102,13 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     int kind = -1;
     fread(&kind, 4, 1, f);
     fclose(f);
-    const int AT = 128 - (kind >= 2 ? 32 : kind ? 24 : 16);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
+    const int AT = 128 - (kind == FILE_MOE ? 16 : kind == FILE_DELTA ? 24 : 32);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
     const auto [base, fd, n, room] = SharedFile(path, AT, alloc);
     if (fd < 0) return printf("cannot share %s\n", path), 1;
     int r = 0;
-    const int T = ((const int *) (base + AT))[kind == 2 ? 2 : 1], N = T * 2048,
-              SIZE = 2
-        * (N
-            + (kind == 3        ? 4 * 2049 * T
-                    : kind == 2 ? 2 * T * 272
-                    : kind      ? 32 * 128 * 128
-                                : 8 * T));
+    const int T = ((const int *) (base + AT))[kind == FILE_QSA ? 2 : 1], N = T * 2048;
+    const int more = kind == FILE_HC ? 4 * 2049 * T : kind == FILE_QSA ? 2 * T * 272 : kind == FILE_DELTA ? 32 * 128 * 128 : 8 * T;   // q4npu.idl の layer の y
+    const int SIZE = 2 * (N + more);
     auto *y = (__fp16 *) alloc(25, 1, SIZE), *first = (__fp16 *) alloc(25, 1, SIZE);
     static char text[4096];
     uint64 cyc = 0, us = 0;
@@ -122,7 +120,7 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     };
     if (!run(1, 1, first)) return 1;
     printf("%s", text);
-    if (const auto * cpu = (const float *) (base + AT + n) - N; !kind) bad |= moe_error(first, (const float *) (base + AT + 16), cpu - N, cpu, T);
+    if (const auto * cpu = (const float *) (base + AT + n) - N; kind == FILE_MOE) bad |= moe_error(first, (const float *) (base + AT + 16), cpu - N, cpu, T);
     for (int k = 1; k <= 4; k++) {
         if (!run(k, 1, y)) return 1;
         const bool same = !memcmp(first, y, SIZE);
@@ -151,44 +149,24 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     printf("%s\n", bad ? "FAIL" : "ok   every run gave the same bits");
     return bad;
 }
-int main(int argc, char ** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 3) return 1;
-    SetEnvironmentVariableA("ADSP_LIBRARY_PATH", argv[2]);
-    _putenv_s("ADSP_LIBRARY_PATH", argv[2]);
-    if (!(drv = LoadLibraryA(argv[1]))) return printf("no driver\n"), 1;
-    remote_rpc_control_unsigned_module u{ 3, 1 };
-    printf("unsigned request: 0x%x\n", remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof u));
-    remote_handle64 h = 0;
-    int r = q4npu_open("file:///libq4npu_skel.so?q4npu_skel_handle_invoke&_modver=1.0&_dom=cdsp", &h);
-    printf("open: 0x%x\n", r);
-    if (r) return 2;
+// 正解のファイル1つを、NPU の上で照合する
+static int check_file(remote_handle64 h, const char * path, Alloc alloc, Release release) {
+    const SharedFile f(path, 0, alloc);
+    if (f.fd < 0) return printf("cannot share %s\n", path), 1;
     static char text[4096];
-    q4npu_info(h, text, sizeof text);
-    printf("%s", text);
-    // NPU と共有するメモリ。ここに置くと、呼び出しのときに写しが作られない
-    auto alloc = (Alloc) (void *) GetProcAddress(drv, "rpcmem_alloc");
-    auto release = (void (*)(void *))(void *) GetProcAddress(drv, "rpcmem_free");
-    if (!alloc || !release) return printf("no shared memory\n"), 1;
-    int bad = strstr(text, "FAIL") != nullptr;
-    if (argc == 5 && !strcmp(argv[3], "--layer")) {
-        bad |= layer(h, argv[4], alloc);
-        q4npu_close(h);
-        return bad;
-    }
-    for (int i = 3; i < argc; i++) {
-        const SharedFile f(argv[i], 0, alloc);
-        if (f.fd < 0) return printf("cannot share %s\n", argv[i]), 1;
-        text[0] = 0;
-        r = q4npu_check(h, f.fd, f.n, text, sizeof text);
-        const std::string all = text;
-        const bool whole = all.ends_with("end\n");
-        printf("== %s: 0x%x\n%s", argv[i], r, all.substr(0, all.size() - (whole ? 4 : 0)).c_str());
-        if (!whole) printf("FAIL the checks did not run to the end\n");
-        bad |= r || !whole || strstr(text, "FAIL");
-        sym("fastrpc_munmap", fastrpc_munmap)(3, f.fd, f.base, f.room);
-        release(f.base);
-    }
+    text[0] = 0;
+    const int r = q4npu_check(h, f.fd, f.n, text, sizeof text);
+    const std::string all = text;
+    const bool whole = all.ends_with("end\n");
+    printf("== %s: 0x%x\n%s", path, r, all.substr(0, all.size() - (whole ? 4 : 0)).c_str());
+    if (!whole) printf("FAIL the checks did not run to the end\n");
+    const bool bad = r || !whole || strstr(text, "FAIL");
+    sym("fastrpc_munmap", fastrpc_munmap)(3, f.fd, f.base, f.room);
+    release(f.base);
+    return bad;
+}
+// 部品ごとの速さと電力
+static int measure_parts(remote_handle64 h, Alloc alloc, Release release) {
     // L2 (1MB) や、システムのキャッシュに収まらない大きさ。1回に 64MB 以上を渡すと、計算は終わるのに
     // 戻り値が (エラーなしで) 0 になる (2026-12-29、32MB までは正しい)
     const int size = 32 << 20;
@@ -199,6 +177,7 @@ int main(int argc, char ** argv) {
     Meter::Snap a, b;
     auto watts = [&] { return b.t[0] > a.t[0] ? (b.e[0] - a.e[0]) * 3.6e-9 / ((b.t[0] - a.t[0]) * 1e-3) : 0; };
     double low = 1e9;
+    int r = 0, bad = 0;
     printf("%-40s %10s %-10s %8s %8s %8s\n", "", "speed", "", "MHz", "watts", "extra");
     for (const Kind & k : kinds) {
         int64 done = 0;
@@ -231,7 +210,36 @@ int main(int argc, char ** argv) {
         k.power ? printf(" %8.1f %8.1f\n", watts(), watts() - idle) : printf("\n");
     }
     release(data);
-    q4npu_close(h);
     printf("idle %.1f W\n", low);
+    return bad;
+}
+int main(int argc, char ** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 3) return 1;
+    SetEnvironmentVariableA("ADSP_LIBRARY_PATH", argv[2]);
+    _putenv_s("ADSP_LIBRARY_PATH", argv[2]);
+    if (!(drv = LoadLibraryA(argv[1]))) return printf("no driver\n"), 1;
+    remote_rpc_control_unsigned_module u{ 3, 1 };
+    printf("unsigned request: 0x%x\n", remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof u));
+    remote_handle64 h = 0;
+    int r = q4npu_open("file:///libq4npu_skel.so?q4npu_skel_handle_invoke&_modver=1.0&_dom=cdsp", &h);
+    printf("open: 0x%x\n", r);
+    if (r) return 2;
+    static char text[4096];
+    q4npu_info(h, text, sizeof text);
+    printf("%s", text);
+    // NPU と共有するメモリ。ここに置くと、呼び出しのときに写しが作られない
+    auto alloc = (Alloc) (void *) GetProcAddress(drv, "rpcmem_alloc");
+    auto release = (Release) (void *) GetProcAddress(drv, "rpcmem_free");
+    if (!alloc || !release) return printf("no shared memory\n"), 1;
+    int bad = strstr(text, "FAIL") != nullptr;
+    if (argc == 5 && !strcmp(argv[3], "--layer")) {
+        bad |= layer(h, argv[4], alloc);
+        q4npu_close(h);
+        return bad;
+    }
+    for (int i = 3; i < argc; i++) bad |= check_file(h, argv[i], alloc, release);
+    bad |= measure_parts(h, alloc, release);
+    q4npu_close(h);
     return bad;
 }

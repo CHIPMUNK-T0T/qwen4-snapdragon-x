@@ -3,6 +3,7 @@
 // 制御トークン (<|im_start|> など) は書式の部分だけで認識し、利用者の文章に同じ文字列があっても普通の文字として扱う。
 #pragma once
 #include "gguf.hpp"
+#include "tokens.hpp"
 #include "unicode_class.hpp"
 #include "utf8.hpp"
 #include <algorithm>
@@ -19,7 +20,7 @@ public:
         const Gguf g(gguf);
         const std::vector<std::string_view> t = g.strings("tokenizer.ggml.tokens");
         const std::vector<int64_t> & type = g.ints("tokenizer.ggml.token_type");
-        if (t.size() != type.size() || t.size() != 248320) throw std::runtime_error("unexpected vocabulary size");
+        if (t.size() != type.size() || t.size() != N_VOCAB) throw std::runtime_error("unexpected vocabulary size");
         std::array<int, 512> byte;
         byte.fill(-1);
         for (int b = 0, n = 0; b < 256; b++)
@@ -40,6 +41,9 @@ public:
                 text_[i] += (char) byte[c];
             }
         }
+        for (const auto & [id, s] : { std::pair(END_OF_TEXT, "<|endoftext|>"), std::pair(IM_END, "<|im_end|>"), std::pair(IMAGE_PAD, "<|image_pad|>"),
+                 std::pair(TOOL_CALL, "<tool_call>"), std::pair(TOOL_CALL_END, "</tool_call>"), std::pair(THINK_END, "</think>") })
+            if (text_[(size_t) id] != s) throw std::runtime_error("unexpected control tokens");
         for (size_t i = 0; i < t.size(); i++)
             if (type[i] == 1) ids_.emplace(text_[i], (int) i);
         for (int b = 0; b < 256; b++)
@@ -159,7 +163,7 @@ private:
         }
         auto offer = [&](int i) {
             const int j = i + len[i];
-            if (i < 0 || j >= n) return;
+            if (j >= n) return;
             const int l = len[i] + len[j];
             if (auto it = ids_.find(w.substr(i, l)); it != ids_.end()) q.push({ it->second, i, l });
         };
@@ -178,124 +182,5 @@ private:
         }
         for (int i = 0; i < n; i += len[i]) out.push_back(id[i]);
     }
-};
-
-// トークンのバイト列をつなぎ、文字が完成した分だけを返す
-class Utf8Stream {
-public:
-    std::string push(const std::string & b) {
-        s_ += b;
-        size_t p = 0;
-        while (p < s_.size()) {
-            const size_t n = utf8_length(s_[p]);
-            size_t k = 1;
-            while (k < n && p + k < s_.size() && utf8_inside(s_[p + k])) k++;
-            if (k < n && p + k == s_.size()) break;
-            p += k;   // 壊れた並びは、次の文字を巻き込まずに、そこまでを渡す
-        }
-        std::string r = s_.substr(0, p);
-        s_.erase(0, p);
-        return r;
-    }
-    std::string rest() { return std::move(s_); }
-
-private:
-    std::string s_;
-};
-
-// 会話の書式 (文章だけ)。effort: off / low / high / xhigh
-class ChatFormat {
-public:
-    ChatFormat(const Tokenizer & t, const std::string & effort) : t_(t), effort_(effort) {
-        if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh")
-            throw std::runtime_error("reasoning effort must be off, low, high or xhigh");
-    }
-    // 会話の先頭に必ず置く。tools: 使えるツールの定義 (JSON)。どの区切りで番号にするかも公式に合わせる
-    void begin(std::vector<int> & o, const std::vector<std::string> & tools = {}) const {
-        open("system", o);
-        t_.encode("Reasoning effort is set to " + effort_ + ".", o);
-        if (tools.empty()) return close(o);
-        t_.encode("\n\n", o);
-        t_.encode("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within "
-                  "<tools></tools> XML tags:\n<tools>\n",
-            o);
-        for (const auto & x : tools) {
-            t_.encode(x, o);
-            t_.encode("\n", o);
-        }
-        t_.encode("</tools>\n\nIf you choose to call a function, use exactly this format:\n", o);
-        call("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", o);
-        close(o);
-    }
-    // role: system / user
-    void turn(const char * role, std::string_view text, std::vector<int> & o) const {
-        t_.encode_format(std::string("<|im_start|>") + role + "\n", o);
-        t_.encode(text, o);
-        t_.encode_format("<|im_end|>\n", o);
-    }
-    void close_tool(std::vector<int> & o) const { t_.encode_format("\n<|im_end|>\n", o); }
-    void open(const char * role, std::vector<int> & o) const { t_.encode_format(std::string("<|im_start|>") + role + "\n", o); }
-    void close(std::vector<int> & o) const { t_.encode_format("<|im_end|>\n", o); }
-    // 履歴の返答。前後の空白は公式の実装と同じく除く
-    // calls: ツール呼び出しの中身 (<function=...> から </function> まで)
-    void past(std::string_view thought, const std::vector<std::string> & parts, const std::vector<std::string> & calls, std::vector<int> & o) const {
-        think(o);
-        t_.encode(strip(thought), o);
-        t_.encode_format("</think>", o);
-        std::vector<std::string> p = parts;
-        for (auto & x : p) {
-            x = trim(x, true, false);
-            if (!x.empty()) break;
-        }
-        for (size_t i = p.size(); i--;) {
-            p[i] = trim(p[i], false, true);
-            if (!p[i].empty()) break;
-        }
-        for (const auto & x : p) t_.encode(x, o);
-        for (const auto & x : calls) call(x, o);
-        close(o);
-    }
-    // 履歴の返答が自分の生成したものなら、文章から作り直さず元の番号の列 (<think> の後から、終わりの印の前まで) を使う
-    void past(const std::vector<int> & body, std::vector<int> & o) const {
-        think(o);
-        o.insert(o.end(), body.begin(), body.end());
-        close(o);
-    }
-    static std::string_view strip(std::string_view s) { return trim(s, true, true); }
-    static std::string_view trim(std::string_view s, bool front, bool back) {   // Python の str.strip と同じ空白
-        auto space = [](std::string_view x) -> size_t {
-            const uint8_t c = (uint8_t) x[0];
-            if ((c >= 9 && c <= 13) || (c >= 28 && c <= 32)) return 1;
-            for (const char * w : { "\xC2\x85", "\xC2\xA0", "\xE1\x9A\x80", "\xE2\x80\xA8", "\xE2\x80\xA9", "\xE2\x80\xAF", "\xE2\x81\x9F", "\xE3\x80\x80" })
-                if (x.starts_with(w)) return strlen(w);
-            return x.size() >= 3 && x.starts_with("\xE2\x80") && (uint8_t) x[2] <= 0x8A ? 3 : 0;
-        };
-        while (front && !s.empty()) {
-            const size_t n = space(s);
-            if (!n) break;
-            s.remove_prefix(n);
-        }
-        while (back && !s.empty()) {
-            size_t p = s.size() - 1;
-            while (p && utf8_inside(s[p])) p--;
-            const size_t n = space(s.substr(p));
-            if (!n || p + n != s.size()) break;
-            s.remove_suffix(n);
-        }
-        return s;
-    }
-    void reply(std::vector<int> & o) const {
-        t_.encode_format(effort_ == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>", o);
-    }
-
-private:
-    void call(std::string_view body, std::vector<int> & o) const {
-        t_.encode_format("<tool_call>\n", o);
-        t_.encode(body, o);
-        t_.encode_format("</tool_call>", o);
-    }
-    void think(std::vector<int> & o) const { t_.encode_format("<|im_start|>assistant\n<think>", o); }
-    const Tokenizer & t_;
-    std::string effort_;
 };
 }

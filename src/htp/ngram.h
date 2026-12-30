@@ -27,7 +27,7 @@ static inline float sum_q(HVX_VectorPair a) {   // qf32 の 64個の合計
 // res、y、inj は hc_net と同じで、先に y を足す (次の hc_net には y を渡さない)。e [T][D]、P: 先頭の位置、ring: CPU が持つ正規化後の値 [位置 % 32][4 * D]、
 // past: 作業用 [NBACK + T][4 * D] (128の倍数の番地)、w: vtcm。T は 256 まで。照合を短く済ませるため、残差 s0〜s1-1 だけを計算できる
 static inline void ngram_net(const Ngram * m, const hf * e, hf * res, int P, int T, const hf * y, const hf * inj, float * ring, int s0, int s1, hf * past,
-    uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
+    uint8_t * vtcm, const Curves * tab, Team * team, int id) {
     const int G = groups_of(T), n = team->n;
     enum { N = HS * D };
     uint8_t *act = vtcm, *val = act + G * KD * HTP_TILE, *key = val + G * KD * HTP_TILE, *w = key + G * NK * HTP_TILE,

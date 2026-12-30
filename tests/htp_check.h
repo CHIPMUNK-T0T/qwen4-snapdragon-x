@@ -1,5 +1,6 @@
 // 自作カーネルの照合。シミュレーター (tests/htp_sim.c) と実機 (tools/htp/device) で同じものを使う
 #pragma once
+#include "htp_files.h"
 #include "ngram.h"
 #include "qsa.h"
 #include <stdio.h>
@@ -34,7 +35,7 @@ static double relative(const float * x, const float * want, int rows, int n, dou
     }
     return sqrt(d / a);
 }
-typedef struct {   // htp_vectors の作ったファイル (種類 0) の中身
+typedef struct {   // htp_vectors の作ったファイル (FILE_MOE) の中身
     int T, e0, e1, first, count;   // first: 重みがある最初の Expert、count: その数
     const float *x, *w, *want, *cpu;
     const int32_t * id;
@@ -54,7 +55,7 @@ static void moe_file(Check * k, MoeFile * f) {
     f->m.shared_gate = take(k, 4 * D);
     const int32_t * used = take(k, 4 * N_EXPERT);
     const uint8_t * s = take(k, 3 * M8);
-    f->m.shared = (Expert) { s, s + M8, s + 2 * M8, D, FF, 1 };
+    f->m.shared = (Expert) { s, s + M8, s + 2 * M8, D, 1 };
     for (int e = 0; e < N_EXPERT; e++) {
         f->m.expert[e] = used[e] ? take(k, 3 * M4) : 0;
         if (used[e]) f->first = f->first < 0 ? e : f->first, f->count++;
@@ -129,7 +130,7 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     result(&k, e4 < 0.05f && e8 < 0.15f && eb < 0.002f, line);
 
     // silu: -40〜40
-    const SiluTable silu = gate_table();
+    const CurveTable silu = gate_table();
     float se = 0, sx = 0;
     for (int i = 0; i < 200; i++) {
         hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
@@ -145,14 +146,14 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
 
     // 1層分
     hf *x = memalign(128, 2 * D * T), *y = memalign(128, 2 * D * T);
+    float * out = memalign(128, 4 * D * T);
+    if (!x || !y || !out) return result(&k, 0, "no memory"), 1;
     static Team team;
     memset(&team, 0, sizeof team);
     team.n = 1;
     to_hf(f.x, x, D * T);
     moe_net(&f.m, x, T, f.e0, f.e1, y, work, &r, &silu, &team, 0);
     route_result(&k, &f, &r.r);
-    float * out = memalign(128, 4 * D * T);
-    if (!x || !y || !out) return result(&k, 0, "no memory"), 1;
     to_sf(y, out, D * T);
     double worst;
     const double n = relative(out, f.want, T, D, &worst), c = relative(f.cpu, f.want, T, D, 0);
@@ -161,7 +162,7 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     free(x), free(y), free(out);
     return k.bad;
 }
-typedef struct {   // htp_vectors_delta の作ったファイル (種類 1) の中身
+typedef struct {   // htp_vectors_delta の作ったファイル (FILE_DELTA) の中身
     int T, h0, h1, s0, s1;
     const float *x, *beta, *dm, *want, *cpu, *want_s, *cpu_s;
     const hf *state, *hist;
@@ -224,12 +225,12 @@ static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char *
     hmx_unit_scale(vtcm);
     Q6_bias_mxmem2_A(vtcm);
     to_hf(f.x, x, D * f.T);
-    const DeltaTable tab = delta_table();
+    const Curves tab = curves();
     float be = 0, bg = 0;   // sigmoid: -20〜20
     for (int i = 0; i < 100; i++) {
         hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
         for (int j = 0; j < 64; j++) a[j] = (float) (i * 64 + j) / 160.0f - 20.0f;
-        *(HVX_Vector *) b = sigmoid_hf(*(HVX_Vector *) a, &tab.sig);
+        *(HVX_Vector *) b = sigmoid_hf(*(HVX_Vector *) a, &tab.sigmoid);
         for (int j = 0; j < 64; j++) be = fmaxf(be, fabsf((float) b[j] - 1 / (1 + expf(-(float) a[j]))));
         *(HVX_Vector *) b = gate_hf(*(HVX_Vector *) a, &tab.gate);
         for (int j = 0; j < 64; j++) bg = fmaxf(bg, fabsf((float) b[j] - 1 / (1 + expf(-(float) a[j]))));
@@ -244,7 +245,7 @@ static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char *
     free(x), free(y), free(state), free(past);
     return k.bad;
 }
-typedef struct {   // htp_vectors_qsa の作ったファイル (種類 2) の中身
+typedef struct {   // htp_vectors_qsa の作ったファイル (FILE_QSA) の中身
     int P, T, h0, h1, s0, s1;
     const float *x, *rot, *ip, *ring, *want, *cpu, *right[2];   // right: K、V、検索キーの正解と CPU の値
     const uint8_t *k, *v;
@@ -361,7 +362,7 @@ static int check_qsa(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     char line[200];
     snprintf(line, sizeof line, "exp: relative error at most %.5f", worst);
     result(&k, worst < 0.02f, line);
-    const DeltaTable tab = delta_table();
+    const Curves tab = curves();
     memset(&team, 0, sizeof team);
     team.n = 1;
     qsa_net(&f.m, x, f.rot, f.P, f.T, &s, f.h0, f.h1, f.s0, f.s1, y, &w, vtcm + HTP_TILE, &tab, &team, 0);
@@ -369,7 +370,7 @@ static int check_qsa(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     qsa_free(&s), free(x), free(y), free(room);
     return k.bad;
 }
-typedef struct {   // htp_vectors_hc の作ったファイル (種類 3) の中身
+typedef struct {   // htp_vectors_hc の作ったファイル (FILE_HC) の中身
     int T, c0, c1;
     const float *res, *y, *add, *after, *want, *cpu, *inj, *cpu_inj;
     Hc m;
@@ -424,7 +425,7 @@ static int check_hc(const uint8_t * file, size_t size, uint8_t * vtcm, char * lo
     Q6_bias_mxmem2_A(vtcm);
     to_hf(f.res, res, HS * D * T), to_hf(f.y, y, D * T);
     for (int i = 0; i < HS * T; i++) inj[i] = (hf) f.add[i];
-    const DeltaTable tab = delta_table();
+    const Curves tab = curves();
     memset(&team, 0, sizeof team);
     team.n = 1;
     hc_net(&f.m, res, T, y, inj, f.c0, f.c1, x, vtcm + HTP_TILE, &tab, &team, 0);
@@ -432,7 +433,7 @@ static int check_hc(const uint8_t * file, size_t size, uint8_t * vtcm, char * lo
     free(res), free(y), free(x), free(inj);
     return k.bad;
 }
-static int check_ngram(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {   // 種類 4: htp_vectors_ngram
+static int check_ngram(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {   // htp_vectors_ngram の作ったファイル (FILE_NGRAM)
     static Team team;
     Check k = { file, file + size, log, cap, 0, 0 };
     enum { N = HS * D };
@@ -457,7 +458,7 @@ static int check_ngram(const uint8_t * file, size_t size, uint8_t * vtcm, char *
     }
     hmx_unit_scale(vtcm);
     Q6_bias_mxmem2_A(vtcm);
-    const DeltaTable tab = delta_table();
+    const Curves tab = curves();
     memset(&team, 0, sizeof team);
     team.n = 1;
     ngram_net(&m, x, r, P, T, x, inj, now, s0, s1, past, vtcm + HTP_TILE, &tab, &team, 0);
@@ -484,10 +485,10 @@ static int check_ngram(const uint8_t * file, size_t size, uint8_t * vtcm, char *
 // file: htp_vectors と htp_vectors_* が作ったファイルの中身。先頭の整数が種類。vtcm: 8MB。HMX を使えるようにしてから呼ぶ。合わなければ 1 を返す
 static int htp_check(const uint8_t * file, size_t size, uint8_t * vtcm, char * log, size_t cap) {
     const int kind = size > 4 ? *(const int32_t *) file : -1;
-    return kind == 0 ? check_moe(file + 4, size - 4, vtcm, log, cap)
-        : kind == 1  ? check_delta(file + 4, size - 4, vtcm, log, cap)
-        : kind == 2  ? check_qsa(file + 4, size - 4, vtcm, log, cap)
-        : kind == 3  ? check_hc(file + 4, size - 4, vtcm, log, cap)
-        : kind == 4  ? check_ngram(file + 4, size - 4, vtcm, log, cap)
-                     : 1;
+    return kind == FILE_MOE  ? check_moe(file + 4, size - 4, vtcm, log, cap)
+        : kind == FILE_DELTA ? check_delta(file + 4, size - 4, vtcm, log, cap)
+        : kind == FILE_QSA   ? check_qsa(file + 4, size - 4, vtcm, log, cap)
+        : kind == FILE_HC    ? check_hc(file + 4, size - 4, vtcm, log, cap)
+        : kind == FILE_NGRAM ? check_ngram(file + 4, size - 4, vtcm, log, cap)
+                             : 1;
 }

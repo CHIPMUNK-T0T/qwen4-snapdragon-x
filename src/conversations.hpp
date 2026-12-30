@@ -82,7 +82,7 @@ private:
         }
     };
     // 会話の出だしの写し
-    struct Shared {
+    struct SharedStart {
         std::unique_ptr<Prefix> p;
         uint64_t used;
     };
@@ -109,7 +109,7 @@ private:
     int begin(Slot & s, const Job & j);
     static int reusable(const Slot & s, const Job & j);
     static bool starts_with(const Job & j, const std::vector<int> & tok, const std::vector<Image> & images, size_t n);
-    Shared * find_shared(const Job & j);
+    SharedStart * find_shared(const Job & j);
     void share(State & st);
     void mark(Slot & s);
     // 読む
@@ -132,18 +132,17 @@ private:
     const ServeOptions & o_;
     Replies & replies_;
     const Vocab vocab_;
-    Marks marks_{};
     std::unique_ptr<Vision> vision_;
     Turn cpu_, npu_turn_;
     Clock::time_point dropped_{};   // モデルのファイルのページを最後に手放した時刻
     std::atomic<int64_t> npu_left_{ 0 };   // NPU が読んでいる会話と順番待ちの会話の、残りのトークン数
 
     std::vector<Slot> slots_;
-    std::vector<Shared> shared_;
+    std::vector<SharedStart> shared_;
     std::vector<Lead> leads_;
     uint64_t clock_ = 0;
 
-    std::mutex gen_mu_;   // 下の5つを守る
+    std::mutex gen_mu_;   // gens_、gen_error_、quit_ を守る
     std::condition_variable gen_added_, gen_done_;
     std::vector<Model::Gen *> gens_;   // 生成中の会話
     std::string gen_error_;

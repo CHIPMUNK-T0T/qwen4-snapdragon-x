@@ -39,16 +39,11 @@ private:
     std::string held_;
 };
 
-// </think>, <tool_call>, </tool_call>
-struct Marks {
-    int think_end, call, call_end;
-};
-
 class ReplyWriter {
 public:
-    ReplyWriter(Job & j, const Tokenizer & t, const Marks & marks, Replies & replies)
-        : j_(j), t_(t), marks_(marks), replies_(replies), stop_(j.stop), args_(call_, j.tools), thinking_(j.thinking) {
-        if (!thinking_) body_.push_back(marks.think_end);   // 思考しないときの </think> は、生成ではなく書式が付けている
+    ReplyWriter(Job & j, const Tokenizer & t, Replies & replies)
+        : j_(j), t_(t), replies_(replies), stop_(j.stop), args_(call_, j.tools), thinking_(j.thinking) {
+        if (!thinking_) body_.push_back(THINK_END);   // 思考しないときの </think> は、生成ではなく書式が付けている
     }
     bool thinking() const { return thinking_; }
 
@@ -62,22 +57,23 @@ public:
         j_.made++;
         body_.push_back(id);
         if (thinking_) {   // 停止文字列は、思考と呼び出しではなく文章だけに使う
-            if (id == marks_.think_end) {
+            if (id == THINK_END) {
                 say(utf8_.rest());
                 thinking_ = false;
             } else say(utf8_.push(t_.bytes(id)));
             return true;
         }
         if (calling_) {
-            if (id == marks_.call_end) return end_call();
+            if (id == TOOL_CALL_END) return end_call();
             call_ += t_.bytes(id);
             if (j_.live) send_args();
             return true;
         }
-        if (id == marks_.call && !j_.tools.empty()) {
+        if (id == TOOL_CALL && !j_.tools.empty()) {
             const std::string cut = utf8_.rest();
             whole_ = whole_ && cut.empty();
-            tell(stop_.push(cut) + stop_.rest());
+            const std::string sure = stop_.push(cut);
+            tell(sure + stop_.rest());
             blank_.clear();
             call_.clear();
             args_.begin();
@@ -98,7 +94,8 @@ public:
         whole_ = whole_ && tail.empty() && !stop_.hit && !thinking_;
         if (thinking_) say(tail);
         else {
-            tell(stop_.push(tail) + stop_.rest());
+            const std::string sure = stop_.push(tail);
+            tell(sure + stop_.rest());
             say(blank_);
         }
         if (whole_) replies_.add(out_, body_);   // 途中で切れた文字や停止文字列があるときは、内容と番号の列が対応しない
@@ -177,7 +174,6 @@ private:
 
     Job & j_;
     const Tokenizer & t_;
-    const Marks marks_;
     Replies & replies_;
     Utf8Stream utf8_;
     StopText stop_;

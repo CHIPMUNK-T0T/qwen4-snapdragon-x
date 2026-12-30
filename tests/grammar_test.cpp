@@ -1,10 +1,12 @@
 // 文法で縛った生成の試験 (重みは読まない。語彙のために GGUF の見出しだけを使う): grammar_test <model.gguf> [生成した値の書き出し先]
 // 書き出し先を付けると、{"schema": ..., "value": ...} を1行ずつ書く。tests/grammar_check.py が、別の実装 (Python の jsonschema) で確かめる
 #include "grammar.hpp"
+#include "refused.hpp"
 #include "sampler.hpp"
+#include "tool_call.hpp"
 #include <chrono>
 #include <cstdio>
-#include <functional>
+#include <set>
 #include <random>
 using namespace qwen4;
 using clk = std::chrono::steady_clock;
@@ -252,21 +254,21 @@ static std::string sample(const Json & s, const Json & root, int depth) {
     return "{" + o + gap() + "}";
 }
 
-int main(int argc, char ** argv) try {
-    if (argc < 2) return 1;
-    const auto begin = clk::now();
-    const Tokenizer t(argv[1]);
-    auto t0 = clk::now();
-    const Vocab vocab(t);
-    printf("vocabulary tree: %zu nodes in %.0f ms\n", vocab.node.size(), ms(t0));
-    FILE * out = argc > 2 ? fopen(argv[2], "wb") : nullptr;
+// 試験の共通の道具。乱数 (rng) は全部の試験で続けて使うので、順番を変えると中身も変わる
+struct Suite {
+    const Tokenizer t;
+    const Vocab vocab;
+    FILE * const out;   // 生成した値の書き出し先。無ければ nullptr
     int calls_seen = 0;
-    std::unordered_map<std::string_view, int> ids;
-    for (int i = 0; i < Vocab::SIZE; i++)
-        if (vocab.usable(i)) ids[t.bytes(i)] = i;
-    const int CALL = vocab.call, CALL_END = vocab.call_end, END = 248046;
+    std::unordered_map<std::string_view, int> ids;   // 文字列から語の番号
+    static constexpr int CALL = TOOL_CALL, CALL_END = TOOL_CALL_END, END = IM_END;
+
+    Suite(const char * model, FILE * f) : t(model), vocab(t), out(f) {
+        for (int i = 0; i < N_VOCAB; i++)
+            if (vocab.usable(i)) ids[t.bytes(i)] = i;
+    }
     // 構文の境目と関係なく切る
-    auto split = [&](const std::string & s) {
+    std::vector<int> split(const std::string & s) const {
         std::vector<int> v;
         for (size_t p = 0; p < s.size();) {
             size_t n = 1 + (size_t) rnd(8);
@@ -275,486 +277,525 @@ int main(int argc, char ** argv) try {
             p += n;
         }
         return v;
-    };
-    auto feed = [&](Matcher & m, const std::vector<int> & v) {
+    }
+    static bool feed(Matcher & m, const std::vector<int> & v) {
         for (int x : v) {
             if (!m.allow(x)) return false;
             m.advance(x);
         }
         return true;
-    };
-    auto accepts = [&](const std::shared_ptr<const Grammar> & g, const std::string & s, bool cuts) {
+    }
+    bool accepts(const std::shared_ptr<const Grammar> & g, const std::string & s, bool cuts) const {
         Matcher m(g, vocab);
         return feed(m, cuts ? split(s) : t.encode(s)) && m.allow(END);
-    };
-    auto of = [&](const std::string & s) {
+    }
+    static std::shared_ptr<const Grammar> of(const std::string & s) {
         const Json j = Json::parse(s);
         return Grammar::make(true, &j, {}, false);
-    };
-
-    {   // 決まった例
-        const auto g = Grammar::make(true, nullptr, {}, false);
-        auto yes = [&](const char * s) { return accepts(g, s, false) && accepts(g, s, true); };
-        bool ok = true;
-        for (const char * s : { "{}", "{ }", "{\n}", R"({"a":1})",
-                 "{\n  \"a\": [1, 2.5e-3, -0, null, true, false, \"x\\n\\u00e9\\ud83d\\ude00日本\"],\n  \"b\": {\"c\": {}}\n}" })
-            if (!yes(s)) {
-                ok = false;
-                printf("  refused %s\n", s);
-            }
-        for (const char * s :
-            { "", "[]", "1", "{", "{}}", "{} ", " {}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{,}", "{a:1}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":.5}",
-                "{\"a\":+1}", "{\"a\":tru}", "{\"a\":\"\\x\"}", "{\"a\":\"\n\"}", "{\"a\":\"\\ud800\"}", "{\"a\":\"\\udc00\"}", "{\"a\":\"\\ud83dx\"}",
-                "{\"a\":1  }", "{\"a\":\"\xff\"}", "{\"a\":\"\xc0\x80\"}", "{\"a\":\"\xed\xa0\x80\"}", "{\"a\":[1,]}", "{\"a\":1e999}" }) {
-            Matcher m(g, vocab);
-            std::vector<int> v;
-            for (const char * c = s; *c; c++) v.push_back(ids.at(std::string_view(c, 1)));
-            if (feed(m, v) && m.allow(END)) {
-                ok = false;
-                printf("  accepted %s\n", s);
-            }
-        }
-        std::string deep = "{\"a\":";
-        for (int i = 0; i < 100; i++) deep += "[";
-        ok = ok && !accepts(g, deep, false);
-        check("free JSON object", ok);
     }
-    {   // 断るもの
-        int n = 0, bad = 0;
-        for (const char * s : { R"({"type":"string","pattern":"a+"})", R"({"type":"string","format":"date"})", R"({"type":"number","multipleOf":2})",
-                 R"({"oneOf":[{"type":"string"}]})", R"({"not":{}})", R"({"type":"array","uniqueItems":true})", R"({"type":"array","prefixItems":[]})",
-                 R"({"type":"object","patternProperties":{}})", R"({"type":"object","properties":{"a":{"type":"strin"}}})", R"({"$ref":"#/$defs/x"})",
-                 R"({"$ref":"http://a/b"})", R"({"$ref":"#"})", R"({"anyOf":[{"$ref":"#"},{"type":"null"}]})",
-                 R"({"type":"object","properties":{"a":{"$ref":"#"}},"required":["a"]})", R"({"type":"object","properties":{},"required":["a"]})",
-                 R"({"type":"string","minLength":3,"maxLength":2})", R"({"type":"integer","minimum":5,"maximum":4})",
-                 R"({"type":"integer","exclusiveMinimum":4,"exclusiveMaximum":5})", R"({"type":"number","exclusiveMinimum":4,"exclusiveMaximum":4})",
-                 R"({"enum":[]})", R"({"type":"string","enum":[1]})",
-                 R"({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}})", R"({"type":"array","items":false})",
-                 R"({"allOf":[{},{}]})", R"({"type":"string","anyOf":[{"minLength":1}]})", R"([1])", R"({"type":"integer","minimum":1e200})" }) {
-            n++;
-            try {
-                of(s);
-                bad++;
-                printf("  not refused: %s\n", s);
-            } catch (const Refused & r) {
-                if (n % 6 == 1) printf("  %s\n", r.message.c_str());
-            }
-        }
-        check("refuses what it cannot enforce", !bad, std::to_string(n) + " schemas");
-    }
-    {   // 数の範囲
-        long bad = 0, n = 0;
-        for (int i = 0; i < 60; i++) {
-            const int a = rnd(700) - 350, b = a + rnd(400);
-            const bool x = maybe(0.5), y = maybe(0.5);
-            if (b - a < 2) continue;
-            const auto g = of("{\"type\":\"integer\",\"" + std::string(x ? "exclusiveMinimum" : "minimum") + "\":" + std::to_string(a) + ",\""
-                + (y ? "exclusiveMaximum" : "maximum") + "\":" + std::to_string(b) + "}");
-            for (int k = -800; k <= 800; k += 1 + rnd(3)) {
-                n++;
-                bad += accepts(g, std::to_string(k), false) != (k >= a + x && k <= b - y);
-            }
-        }
-        auto dec = [](int k) {
-            char s[32];
-            snprintf(s, sizeof s, "%s%d.%02d", k < 0 ? "-" : "", std::abs(k) / 100, std::abs(k) % 100);
-            std::string r = s;
-            if (maybe(0.7)) {
-                while (r.back() == '0') r.pop_back();
-                if (r.back() == '.') r.pop_back();
-            } else r += std::string((size_t) rnd(3), '0');
-            return r;
-        };
-        for (int i = 0; i < 100; i++) {
-            const int a = rnd(5000) - 2500, b = a + 1 + rnd(3000);
-            const bool x = maybe(0.5), y = maybe(0.5);
-            const auto g = of("{\"type\":\"number\",\"" + std::string(x ? "exclusiveMinimum" : "minimum") + "\":" + dec(a) + ",\""
-                + (y ? "exclusiveMaximum" : "maximum") + "\":" + dec(b) + "}");
-            for (int j = 0; j < 200; j++) {
-                const int k = maybe(0.3) ? a + rnd(5) - 2 : maybe(0.3) ? b + rnd(5) - 2 : rnd(9000) - 4500;
-                if (!k) continue;
-                n++;
-                bad += accepts(g, dec(k), false) != (x ? k > a : k >= a) * (y ? k < b : k <= b);
-            }
-        }
-        const auto g = of(R"({"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991})"), h = of(R"({"type":"number","minimum":2.5e-3})");
-        bad += !accepts(g, "9007199254740991", false) + accepts(g, "9007199254740992", false) + !accepts(g, "-9007199254740991", false)
-            + !accepts(g, "0", false) + accepts(g, "-0", false) + !accepts(h, "0.0025", false) + accepts(h, "0.0024", false) + !accepts(h, "12345", false);
-        check("number ranges", !bad, std::to_string(n) + " numbers, wrong: " + std::to_string(bad));
-    }
-    {   // 乱数の Schema: 正しい値は通り、壊した値が通るのは、それも正しいときだけ
-        int n = 0, bad = 0, broken = 0, passed = 0, refused = 0;
-        for (int i = 0; i < 250; i++) {
-            const std::string s = whole(3);
-            const Json j = Json::parse(s);
-            std::shared_ptr<const Grammar> g;
-            try {
-                g = Grammar::make(true, &j, {}, false);
-            } catch (const Refused & r) {
-                printf("  refused: %s\n", r.message.c_str());
-                refused++;
-                continue;
-            }
-            for (int k = 0; k < 3; k++) {
-                const std::string v = sample(j, j, 4);
-                if (!valid(Json::parse(v), j, j)) {
-                    bad++;
-                    printf("  bad sample %s for %s\n", v.c_str(), s.c_str());
-                    continue;
-                }
-                n++;
-                if (!accepts(g, v, false) || !accepts(g, v, true)) {
-                    bad++;
-                    if (bad < 5) printf("  refused %s\n  for %s\n", v.c_str(), s.c_str());
-                }
-                for (int q = 0; q < 10; q++) {
-                    std::string w = v;
-                    for (int c = 1 + rnd(2); c--;) {
-                        const size_t p = (size_t) rnd((int) w.size()), l = 1 + (size_t) rnd(4);
-                        switch (rnd(4)) {
-                        case 0: w.erase(p, l); break;
-                        case 1: w.insert(p, w.substr((size_t) rnd((int) w.size()), l)); break;
-                        case 2: w[p] = "{}[]\",:0a \\-"[rnd(12)]; break;
-                        default: w.insert(p, 1, "{}[]\",:0a \\-"[rnd(12)]);
-                        }
-                        if (w.empty()) w = " ";
-                    }
-                    broken++;
-                    if (!accepts(g, w, true)) continue;
-                    passed++;
-                    bool ok = false;
-                    try {
-                        ok = valid(Json::parse(w), j, j);
-                    } catch (const std::exception &) {}
-                    if (!ok) {
-                        bad++;
-                        if (bad < 5) printf("  accepted %s\n  for %s\n", w.c_str(), s.c_str());
-                    }
-                }
-            }
-        }
-        check("random schemas", !bad && !refused,
-            std::to_string(n) + " values, " + std::to_string(broken) + " broken ones (" + std::to_string(passed)
-                + " still valid and accepted), wrong: " + std::to_string(bad));
-    }
-    auto tool = [&](const std::string & par, bool strict = true) {
+    static Json tool(const std::string & par, bool strict = true) {
         return Json::parse("{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":" + par + (strict ? ",\"strict\":true}}" : "}}"));
+    }
+
+    void free_json();
+    void refusals();
+    void number_ranges();
+    void random_schemas();
+    void tool_calls();
+    void broken_name();
+    void order();
+    void masks_and_picks();
+    void long_string();
+    void hard_schemas();
+};
+// 決まった例
+void Suite::free_json() {
+    const auto g = Grammar::make(true, nullptr, {}, false);
+    auto yes = [&](const char * s) { return accepts(g, s, false) && accepts(g, s, true); };
+    bool ok = true;
+    for (const char * s :
+        { "{}", "{ }", "{\n}", R"({"a":1})", "{\n  \"a\": [1, 2.5e-3, -0, null, true, false, \"x\\n\\u00e9\\ud83d\\ude00日本\"],\n  \"b\": {\"c\": {}}\n}" })
+        if (!yes(s)) {
+            ok = false;
+            printf("  refused %s\n", s);
+        }
+    for (const char * s : { "", "[]", "1", "{", "{}}", "{} ", " {}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{,}", "{a:1}", "{\"a\":01}", "{\"a\":1.}",
+             "{\"a\":.5}", "{\"a\":+1}", "{\"a\":tru}", "{\"a\":\"\\x\"}", "{\"a\":\"\n\"}", "{\"a\":\"\\ud800\"}", "{\"a\":\"\\udc00\"}",
+             "{\"a\":\"\\ud83dx\"}", "{\"a\":1  }", "{\"a\":\"\xff\"}", "{\"a\":\"\xc0\x80\"}", "{\"a\":\"\xed\xa0\x80\"}", "{\"a\":[1,]}", "{\"a\":1e999}" }) {
+        Matcher m(g, vocab);
+        std::vector<int> v;
+        for (const char * c = s; *c; c++) v.push_back(ids.at(std::string_view(c, 1)));
+        if (feed(m, v) && m.allow(END)) {
+            ok = false;
+            printf("  accepted %s\n", s);
+        }
+    }
+    std::string deep = "{\"a\":";
+    for (int i = 0; i < 100; i++) deep += "[";
+    ok = ok && !accepts(g, deep, false);
+    check("free JSON object", ok);
+}
+// 断るもの
+void Suite::refusals() {
+    int n = 0, bad = 0;
+    for (const char * s : { R"({"type":"string","pattern":"a+"})", R"({"type":"string","format":"date"})", R"({"type":"number","multipleOf":2})",
+             R"({"oneOf":[{"type":"string"}]})", R"({"not":{}})", R"({"type":"array","uniqueItems":true})", R"({"type":"array","prefixItems":[]})",
+             R"({"type":"object","patternProperties":{}})", R"({"type":"object","properties":{"a":{"type":"strin"}}})", R"({"$ref":"#/$defs/x"})",
+             R"({"$ref":"http://a/b"})", R"({"$ref":"#"})", R"({"anyOf":[{"$ref":"#"},{"type":"null"}]})",
+             R"({"type":"object","properties":{"a":{"$ref":"#"}},"required":["a"]})", R"({"type":"object","properties":{},"required":["a"]})",
+             R"({"type":"string","minLength":3,"maxLength":2})", R"({"type":"integer","minimum":5,"maximum":4})",
+             R"({"type":"integer","exclusiveMinimum":4,"exclusiveMaximum":5})", R"({"type":"number","exclusiveMinimum":4,"exclusiveMaximum":4})",
+             R"({"enum":[]})", R"({"type":"string","enum":[1]})",
+             R"({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}})", R"({"type":"array","items":false})",
+             R"({"allOf":[{},{}]})", R"({"type":"string","anyOf":[{"minLength":1}]})", R"([1])", R"({"type":"integer","minimum":1e200})" }) {
+        n++;
+        try {
+            of(s);
+            bad++;
+            printf("  not refused: %s\n", s);
+        } catch (const Refused & r) {
+            if (n % 6 == 1) printf("  %s\n", r.message.c_str());
+        }
+    }
+    check("refuses what it cannot enforce", !bad, std::to_string(n) + " schemas");
+}
+// 数の範囲
+void Suite::number_ranges() {
+    long bad = 0, n = 0;
+    for (int i = 0; i < 60; i++) {
+        const int a = rnd(700) - 350, b = a + rnd(400);
+        const bool x = maybe(0.5), y = maybe(0.5);
+        if (b - a < 2) continue;
+        const auto g = of("{\"type\":\"integer\",\"" + std::string(x ? "exclusiveMinimum" : "minimum") + "\":" + std::to_string(a) + ",\""
+            + (y ? "exclusiveMaximum" : "maximum") + "\":" + std::to_string(b) + "}");
+        for (int k = -800; k <= 800; k += 1 + rnd(3)) {
+            n++;
+            bad += accepts(g, std::to_string(k), false) != (k >= a + x && k <= b - y);
+        }
+    }
+    auto dec = [](int k) {
+        char s[32];
+        snprintf(s, sizeof s, "%s%d.%02d", k < 0 ? "-" : "", std::abs(k) / 100, std::abs(k) % 100);
+        std::string r = s;
+        if (maybe(0.7)) {
+            while (r.back() == '0') r.pop_back();
+            if (r.back() == '.') r.pop_back();
+        } else r += std::string((size_t) rnd(3), '0');
+        return r;
     };
-    {   // ツール: 読み戻した引数が、書いた引数と同じになるものだけが通る
-        // 読み戻せるが、終わりと紛らわしいので書かせない
-        auto early = [](const std::string & b) {
-            for (size_t p = 0; (p = b.find("</parameter>", p)) != std::string::npos;)
-                if (const size_t q = b.find_first_not_of(" \n\r\t", p += 12); q != std::string::npos && b.compare(q, 11, "</function>") == 0) return true;
-            return false;
-        };
-        int n = 0, bad = 0, unsafe = 0;
-        for (int i = 0; i < 300; i++) {
-            const std::string s = object(2, true);
-            const std::vector<Json> tools{ tool(s) };
-            const Json & par = *tools[0].find("function")->find("parameters");
-            std::shared_ptr<const Grammar> g;
-            try {
-                g = Grammar::make(false, nullptr, tools, true);
-            } catch (const Refused & r) {
+    for (int i = 0; i < 100; i++) {
+        const int a = rnd(5000) - 2500, b = a + 1 + rnd(3000);
+        const bool x = maybe(0.5), y = maybe(0.5);
+        const auto g = of("{\"type\":\"number\",\"" + std::string(x ? "exclusiveMinimum" : "minimum") + "\":" + dec(a) + ",\""
+            + (y ? "exclusiveMaximum" : "maximum") + "\":" + dec(b) + "}");
+        for (int j = 0; j < 200; j++) {
+            const int k = maybe(0.3) ? a + rnd(5) - 2 : maybe(0.3) ? b + rnd(5) - 2 : rnd(9000) - 4500;
+            if (!k) continue;
+            n++;
+            bad += accepts(g, dec(k), false) != (x ? k > a : k >= a) * (y ? k < b : k <= b);
+        }
+    }
+    const auto g = of(R"({"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991})"), h = of(R"({"type":"number","minimum":2.5e-3})");
+    bad += !accepts(g, "9007199254740991", false) + accepts(g, "9007199254740992", false) + !accepts(g, "-9007199254740991", false) + !accepts(g, "0", false)
+        + accepts(g, "-0", false) + !accepts(h, "0.0025", false) + accepts(h, "0.0024", false) + !accepts(h, "12345", false);
+    check("number ranges", !bad, std::to_string(n) + " numbers, wrong: " + std::to_string(bad));
+}
+// 乱数の Schema: 正しい値は通り、壊した値が通るのは、それも正しいときだけ
+void Suite::random_schemas() {
+    int n = 0, bad = 0, broken = 0, passed = 0, refused = 0;
+    for (int i = 0; i < 250; i++) {
+        const std::string s = whole(3);
+        const Json j = Json::parse(s);
+        std::shared_ptr<const Grammar> g;
+        try {
+            g = Grammar::make(true, &j, {}, false);
+        } catch (const Refused & r) {
+            printf("  refused: %s\n", r.message.c_str());
+            refused++;
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            const std::string v = sample(j, j, 4);
+            if (!valid(Json::parse(v), j, j)) {
                 bad++;
-                printf("  refused: %s\n", r.message.c_str());
+                printf("  bad sample %s for %s\n", v.c_str(), s.c_str());
                 continue;
             }
-            for (int k = 0; k < 4; k++) {
-                const Json v = Json::parse(sample(par, par, 3));
-                std::string x = "\n<function=f>\n";
-                bool safe = true;
-                for (const auto & [key, a] : v.items()) {
-                    const std::string b = a->kind == Json::STR ? a->s : a->dump();
-                    x += "<parameter=" + *key + ">\n" + b + "\n</parameter>\n";
-                    const std::string c = "\n" + b + "\n";
-                    if (a->kind == Json::STR ? c.find("\n</parameter>\n") != std::string::npos || early(b) || (!b.empty() && b.back() == '\r')
-                                             : b.find("</parameter>") != std::string::npos)
-                        safe = false;
+            n++;
+            if (!accepts(g, v, false) || !accepts(g, v, true)) {
+                bad++;
+                if (bad < 5) printf("  refused %s\n  for %s\n", v.c_str(), s.c_str());
+            }
+            for (int q = 0; q < 10; q++) {
+                std::string w = v;
+                for (int c = 1 + rnd(2); c--;) {
+                    const size_t p = (size_t) rnd((int) w.size()), l = 1 + (size_t) rnd(4);
+                    switch (rnd(4)) {
+                    case 0: w.erase(p, l); break;
+                    case 1: w.insert(p, w.substr((size_t) rnd((int) w.size()), l)); break;
+                    case 2: w[p] = "{}[]\",:0a \\-"[rnd(12)]; break;
+                    default: w.insert(p, 1, "{}[]\",:0a \\-"[rnd(12)]);
+                    }
+                    if (w.empty()) w = " ";
                 }
-                x += "</function>\n";
-                Call c;
-                const bool same = read_call(x, tools, c) && c.args.dump(true) == v.dump(true);
-                Matcher m(g, vocab);
-                m.advance(ids.at("a"));
-                m.advance(CALL);
-                const bool ok = feed(m, maybe(0.5) ? split(x) : t.encode(x)) && m.allow(CALL_END);
-                n++;
-                unsafe += !same;
-                if (ok ? !same : same && safe) {
+                broken++;
+                if (!accepts(g, w, true)) continue;
+                passed++;
+                bool ok = false;
+                try {
+                    ok = valid(Json::parse(w), j, j);
+                } catch (const std::exception &) {}
+                if (!ok) {
                     bad++;
-                    if (bad < 5) printf("  %s: %s\n  for %s\n", ok ? "accepted but read differently" : "refused", x.c_str(), s.c_str());
-                }
-                if (ok) {
-                    m.advance(CALL_END);
-                    if (!m.free()) bad++;
+                    if (bad < 5) printf("  accepted %s\n  for %s\n", w.c_str(), s.c_str());
                 }
             }
         }
-        check("tool calls are read back as written", !bad,
-            std::to_string(n) + " calls (" + std::to_string(unsafe) + " cannot be read back and are refused), wrong: " + std::to_string(bad));
-        calls_seen = n;
-        int no = 0;
-        for (const char * s :
-            { R"({"type":"object","properties":{"a":{"type":["string","integer"]}}})", R"({"type":"object","properties":{"a":{"enum":["1",1]}}})",
-                R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}})", R"({"type":"object","properties":{},"additionalProperties":true})",
-                R"({"type":"object","properties":{"a>b":{"type":"string"}}})", R"({"$ref":"#/$defs/a"})" })
-            try {
-                Grammar::make(false, nullptr, { tool(s) }, true);
-                printf("  not refused: %s\n", s);
-            } catch (const Refused & r) { no++; }
-        check("refuses unclear tool parameters", no == 6);
-        const std::vector<Json> refs{ tool(
-            R"({"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]},"b":{"$ref":"#/properties/a/anyOf/0"}},"required":["b"]})") };
-        const std::string x = "\n<function=f>\n<parameter=b>\n12345\n</parameter>\n</function>\n";
-        Matcher m(Grammar::make(false, nullptr, refs, true), vocab);
-        m.advance(CALL);
-        Call c;
-        check("a $ref into an array", feed(m, t.encode(x)) && m.allow(CALL_END) && read_call(x, refs, c) && c.args.dump() == "{\"b\": \"12345\"}");
     }
-    {   // tool_choice で書き出しを決めるときは、名前を番号にしてから文法で確かめる。壊れた UTF-8 の名前でも食い違わないか
-        const std::vector<Json> tools{ Json::parse(
-            "{\"type\":\"function\",\"function\":{\"name\":\"f\xFF\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{}}}}") };
-        Matcher m(Grammar::make(false, nullptr, tools, true), vocab);
-        m.advance(CALL);
-        check("a function name with broken UTF-8", feed(m, t.encode("\n<function=f\xFF>\n")));
-    }
-    {   // 会話の流れ: 呼び出しと JSON の順、strict でないツール
-        const Json s = Json::parse(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})");
-        const std::vector<Json> loose{ tool("{\"type\":\"object\"}", false) },
-            both{
-                loose[0],
-                Json::parse(
-                    R"({"type":"function","function":{"name":"g","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}})")
-            };
-        bool ok = !Grammar::make(false, nullptr, loose, true) && !Grammar::make(false, nullptr, both, false) && !Grammar::make(false, nullptr, {}, true);
-        {
-            Matcher m(Grammar::make(true, &s, loose, true), vocab);
-            ok = ok && m.allow(CALL) && !m.allow(END) && !m.allow(CALL_END);
-            m.advance(CALL);
-            ok = ok && m.free();
-            feed(m, t.encode("anything"));
-            m.advance(CALL_END);
-            ok = ok && !m.free() && m.allow(CALL) && m.allow(END) && !m.allow(ids.at("{"));
+    check("random schemas", !bad && !refused,
+        std::to_string(n) + " values, " + std::to_string(broken) + " broken ones (" + std::to_string(passed)
+            + " still valid and accepted), wrong: " + std::to_string(bad));
+}
+// ツール: 読み戻した引数が、書いた引数と同じになるものだけが通る
+void Suite::tool_calls() {
+    // 読み戻せるが、終わりと紛らわしいので書かせない
+    auto early = [](const std::string & b) {
+        for (size_t p = 0; (p = b.find("</parameter>", p)) != std::string::npos;)
+            if (const size_t q = b.find_first_not_of(" \n\r\t", p += 12); q != std::string::npos && b.compare(q, 11, "</function>") == 0) return true;
+        return false;
+    };
+    int n = 0, bad = 0, unsafe = 0;
+    for (int i = 0; i < 300; i++) {
+        const std::string s = object(2, true);
+        const std::vector<Json> tools{ tool(s) };
+        const Json & par = *tools[0].find("function")->find("parameters");
+        std::shared_ptr<const Grammar> g;
+        try {
+            g = Grammar::make(false, nullptr, tools, true);
+        } catch (const Refused & r) {
+            bad++;
+            printf("  refused: %s\n", r.message.c_str());
+            continue;
         }
-        {
-            Matcher m(Grammar::make(true, &s, loose, true), vocab);
-            ok = ok && feed(m, t.encode("{\"a\": 5}")) && !m.allow(CALL) && m.allow(END) && !m.allow(248045);
-        }
-        {
-            Matcher m(Grammar::make(true, &s, loose, false), vocab);
-            ok = ok && !m.allow(CALL);
-        }
-        {
-            Matcher m(Grammar::make(false, nullptr, both, true), vocab);
-            ok = ok && m.free() && feed(m, t.encode("text"));
-            m.advance(CALL);
-            ok = ok && !m.free() && !m.allow(END) && feed(m, t.encode("\n<function=")) && !m.allow(ids.at("x")) && feed(m, t.encode("g>\n")) && !m.free()
-                && !m.allow(ids.at("a")) && feed(m, t.encode("<parameter=x>\n")) && !m.allow(ids.at("a"))
-                && feed(m, t.encode("12\n</parameter>\n</function>\n")) && !m.allow(END) && m.allow(CALL_END);
-            m.advance(CALL_END);
-            ok = ok && m.free();
-            m.advance(CALL);
-            ok = ok && feed(m, t.encode("\n<function=f>\n")) && m.free();
-        }
-        check("order of text, calls and JSON", ok);
-    }
-    {   // 一覧と1語ずつの答えが同じか。選び方が、許可されない語を -∞ にした場合と同じか。縛った乱数の生成が必ず正しい値で終わるか
-        std::normal_distribution<float> normal(0, 3);
-        std::vector<float> x(Vocab::SIZE), y(Vocab::SIZE);
-        int bad = 0, states = 0, picks = 0, runs = 0;
-        double worst = 0, total = 0, pick_worst = 0, pick_total = 0;
-        long pick_n = 0;
-        std::vector<double> times;
-        std::vector<float> pool((size_t) 1 << 20);
-        for (float & v : pool) v = normal(rng);
-        auto close = [&](Matcher & m, bool call) -> std::string {   // できるだけ早く終わるように進め、書いた文字を返す。進めなければ空
-            if (call) {
-                Matcher c = m;
-                const std::string end = "\n</parameter>\n";
-                if (feed(c, split(end))) {
-                    feed(m, split(end));
-                    return end;
-                }
+        for (int k = 0; k < 4; k++) {
+            const Json v = Json::parse(sample(par, par, 3));
+            std::string x = "\n<function=f>\n";
+            bool safe = true;
+            for (const auto & [key, a] : v.items()) {
+                const std::string b = a->kind == Json::STR ? a->s : a->dump();
+                x += "<parameter=" + *key + ">\n" + b + "\n</parameter>\n";
+                const std::string c = "\n" + b + "\n";
+                if (a->kind == Json::STR ? c.find("\n</parameter>\n") != std::string::npos || early(b) || (!b.empty() && b.back() == '\r')
+                                         : b.find("</parameter>") != std::string::npos)
+                    safe = false;
             }
-            std::string all = m.allow(ids.at("z")) ? "\"" : "";
-            all += "}]\"nft0123456789,:abcdeghijklmopqrsuvwxyz<>=/[{ ";
-            for (int b = 1; b < 256; b++) all += (char) b;
-            for (const char c : all) {
-                const std::string one(1, c);
-                if (const int id = ids.at(one); m.allow(id)) {
-                    m.advance(id);
-                    return one;
-                }
+            x += "</function>\n";
+            Call c;
+            const bool same = read_call(x, tools, c) && c.args.dump(true) == v.dump(true);
+            Matcher m(g, vocab);
+            m.advance(ids.at("a"));
+            m.advance(CALL);
+            const bool ok = feed(m, maybe(0.5) ? split(x) : t.encode(x)) && m.allow(CALL_END);
+            n++;
+            unsafe += !same;
+            if (ok ? !same : same && safe) {
+                bad++;
+                if (bad < 5) printf("  %s: %s\n  for %s\n", ok ? "accepted but read differently" : "refused", x.c_str(), s.c_str());
             }
-            return "";
+            if (ok) {
+                m.advance(CALL_END);
+                if (!m.free()) bad++;
+            }
+        }
+    }
+    check("tool calls are read back as written", !bad,
+        std::to_string(n) + " calls (" + std::to_string(unsafe) + " cannot be read back and are refused), wrong: " + std::to_string(bad));
+    calls_seen = n;
+    int no = 0;
+    for (const char * s : { R"({"type":"object","properties":{"a":{"type":["string","integer"]}}})", R"({"type":"object","properties":{"a":{"enum":["1",1]}}})",
+             R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}})", R"({"type":"object","properties":{},"additionalProperties":true})",
+             R"({"type":"object","properties":{"a>b":{"type":"string"}}})", R"({"$ref":"#/$defs/a"})" })
+        try {
+            Grammar::make(false, nullptr, { tool(s) }, true);
+            printf("  not refused: %s\n", s);
+        } catch (const Refused & r) { no++; }
+    check("refuses unclear tool parameters", no == 6);
+    const std::vector<Json> refs{ tool(
+        R"({"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]},"b":{"$ref":"#/properties/a/anyOf/0"}},"required":["b"]})") };
+    const std::string x = "\n<function=f>\n<parameter=b>\n12345\n</parameter>\n</function>\n";
+    Matcher m(Grammar::make(false, nullptr, refs, true), vocab);
+    m.advance(CALL);
+    Call c;
+    check("a $ref into an array", feed(m, t.encode(x)) && m.allow(CALL_END) && read_call(x, refs, c) && c.args.dump() == "{\"b\": \"12345\"}");
+}
+// tool_choice で書き出しを決めるときは、名前を番号にしてから文法で確かめる。壊れた UTF-8 の名前でも食い違わないか
+void Suite::broken_name() {
+    const std::vector<Json> tools{ Json::parse(
+        "{\"type\":\"function\",\"function\":{\"name\":\"f\xFF\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{}}}}") };
+    Matcher m(Grammar::make(false, nullptr, tools, true), vocab);
+    m.advance(CALL);
+    check("a function name with broken UTF-8", feed(m, t.encode("\n<function=f\xFF>\n")));
+}
+// 会話の流れ: 呼び出しと JSON の順、strict でないツール
+void Suite::order() {
+    const Json s = Json::parse(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})");
+    const std::vector<Json> loose{ tool("{\"type\":\"object\"}", false) },
+        both{
+            loose[0],
+            Json::parse(
+                R"({"type":"function","function":{"name":"g","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}})")
         };
-        for (int i = 0; i < 240; i++) {
-            const bool call = i % 3 == 2;
-            const std::string s = i == 0 ? ""
-                : i == 1
-                ? R"({"type":"object","properties":{"s":{"type":"string","minLength":40,"maxLength":60},"n":{"type":"array","items":{"type":"number"},"minItems":5}},"required":["s","n"],"additionalProperties":false})"
-                : call ? object(2, true)
-                       : whole(3);
-            std::vector<Json> tools;
-            Json j;
-            if (call) tools.push_back(tool(s));
-            else if (i) j = Json::parse(s);
-            Matcher m(call ? Grammar::make(false, nullptr, tools, true) : Grammar::make(true, i ? &j : nullptr, {}, false), vocab);
-            if (call) m.advance(CALL);
-            std::string text;
-            Sampler a, b;
-            a.seed = b.seed = (uint64_t) i;
-            a.top_k = b.top_k = i % 4 == 3 ? 0 : 20;
-            a.top_p = b.top_p = i % 8 == 7 ? 1.0f : 0.95f;
-            const bool greedy = i % 5 == 4;
-            bool stuck = false;
-            const int steps = rnd(60);
-            for (int k = 0; k < 4000; k++) {
-                if (m.allow(call ? CALL_END : END) && (k >= steps || maybe(0.05))) break;
-                if (k < steps) {
-                    const size_t at = (size_t) rnd((int) (pool.size() - x.size()));
-                    std::copy_n(pool.begin() + (std::ptrdiff_t) at, x.size(), x.begin());
-                    const bool deep = i < 80 && k % 4 == 0;
-                    if (deep) {
-                        const bool fresh = !m.known();
-                        t0 = clk::now();
-                        const auto bits = m.mask();
-                        const double d = ms(t0);
-                        if (fresh) {
-                            worst = std::max(worst, d);
-                            total += d;
-                            states++;
-                            times.push_back(d);
-                        }
-                        if (states % 4 == 0)
-                            for (int q = 0; q < Vocab::SIZE; q++)
-                                if ((bits[(size_t) q / 64] >> q % 64 & 1) != m.allow(q)) {
-                                    bad++;
-                                    if (bad < 5) printf("  mask differs at token %d\n", q);
-                                }
-                    }
-                    Allowed ok(m);
+    bool ok = !Grammar::make(false, nullptr, loose, true) && !Grammar::make(false, nullptr, both, false) && !Grammar::make(false, nullptr, {}, true);
+    {
+        Matcher m(Grammar::make(true, &s, loose, true), vocab);
+        ok = ok && m.allow(CALL) && !m.allow(END) && !m.allow(CALL_END);
+        m.advance(CALL);
+        ok = ok && m.free();
+        feed(m, t.encode("anything"));
+        m.advance(CALL_END);
+        ok = ok && !m.free() && m.allow(CALL) && m.allow(END) && !m.allow(ids.at("{"));
+    }
+    {
+        Matcher m(Grammar::make(true, &s, loose, true), vocab);
+        ok = ok && feed(m, t.encode("{\"a\": 5}")) && !m.allow(CALL) && m.allow(END) && !m.allow(N_TEXT + 1);
+    }
+    {
+        Matcher m(Grammar::make(true, &s, loose, false), vocab);
+        ok = ok && !m.allow(CALL);
+    }
+    {
+        Matcher m(Grammar::make(false, nullptr, both, true), vocab);
+        ok = ok && m.free() && feed(m, t.encode("text"));
+        m.advance(CALL);
+        ok = ok && !m.free() && !m.allow(END) && feed(m, t.encode("\n<function=")) && !m.allow(ids.at("x")) && feed(m, t.encode("g>\n")) && !m.free()
+            && !m.allow(ids.at("a")) && feed(m, t.encode("<parameter=x>\n")) && !m.allow(ids.at("a")) && feed(m, t.encode("12\n</parameter>\n</function>\n"))
+            && !m.allow(END) && m.allow(CALL_END);
+        m.advance(CALL_END);
+        ok = ok && m.free();
+        m.advance(CALL);
+        ok = ok && feed(m, t.encode("\n<function=f>\n")) && m.free();
+    }
+    check("order of text, calls and JSON", ok);
+}
+// 一覧と1語ずつの答えが同じか。選び方が、許可されない語を -∞ にした場合と同じか。縛った乱数の生成が必ず正しい値で終わるか
+void Suite::masks_and_picks() {
+    clk::time_point t0;
+    std::normal_distribution<float> normal(0, 3);
+    std::vector<float> x(N_VOCAB), y(N_VOCAB);
+    int bad = 0, states = 0, picks = 0, runs = 0;
+    double worst = 0, total = 0, pick_worst = 0, pick_total = 0;
+    long pick_n = 0;
+    std::vector<double> times;
+    std::vector<float> pool((size_t) 1 << 20);
+    for (float & v : pool) v = normal(rng);
+    auto close = [&](Matcher & m, bool call) -> std::string {   // できるだけ早く終わるように進め、書いた文字を返す。進めなければ空
+        if (call) {
+            Matcher c = m;
+            const std::string end = "\n</parameter>\n";
+            if (feed(c, split(end))) {
+                feed(m, split(end));
+                return end;
+            }
+        }
+        std::string all = m.allow(ids.at("z")) ? "\"" : "";
+        all += "}]\"nft0123456789,:abcdeghijklmopqrsuvwxyz<>=/[{ ";
+        for (int b = 1; b < 256; b++) all += (char) b;
+        for (const char c : all) {
+            const std::string one(1, c);
+            if (const int id = ids.at(one); m.allow(id)) {
+                m.advance(id);
+                return one;
+            }
+        }
+        return "";
+    };
+    for (int i = 0; i < 240; i++) {
+        const bool call = i % 3 == 2;
+        const std::string s = i == 0 ? ""
+            : i == 1
+            ? R"({"type":"object","properties":{"s":{"type":"string","minLength":40,"maxLength":60},"n":{"type":"array","items":{"type":"number"},"minItems":5}},"required":["s","n"],"additionalProperties":false})"
+            : call ? object(2, true)
+                   : whole(3);
+        std::vector<Json> tools;
+        Json j;
+        if (call) tools.push_back(tool(s));
+        else if (i) j = Json::parse(s);
+        Matcher m(call ? Grammar::make(false, nullptr, tools, true) : Grammar::make(true, i ? &j : nullptr, {}, false), vocab);
+        if (call) m.advance(CALL);
+        std::string text;
+        Sampler a, b;
+        a.seed = b.seed = (uint64_t) i;
+        a.top_k = b.top_k = i % 4 == 3 ? 0 : 20;
+        a.top_p = b.top_p = i % 8 == 7 ? 1.0f : 0.95f;
+        const bool greedy = i % 5 == 4;
+        bool stuck = false;
+        const int steps = rnd(60);
+        for (int k = 0; k < 4000; k++) {
+            if (m.allow(call ? CALL_END : END) && (k >= steps || maybe(0.05))) break;
+            if (k < steps) {
+                const size_t at = (size_t) rnd((int) (pool.size() - x.size()));
+                std::copy_n(pool.begin() + (std::ptrdiff_t) at, x.size(), x.begin());
+                const bool deep = i < 80 && k % 4 == 0;
+                if (deep) {
+                    const bool fresh = !m.known();
                     t0 = clk::now();
-                    const int id = greedy ? a.best(x.data(), Vocab::SIZE, ok) : a(x.data(), Vocab::SIZE, ok);
+                    const auto bits = m.mask();
                     const double d = ms(t0);
-                    if (a.top_k) {
-                        pick_worst = std::max(pick_worst, d);
-                        pick_total += d;
-                        pick_n++;
+                    if (fresh) {
+                        worst = std::max(worst, d);
+                        total += d;
+                        states++;
+                        times.push_back(d);
                     }
-                    if (k % 3 == 0) {
-                        const auto bits = m.mask();
-                        for (size_t q = 0; q < y.size(); q++) y[q] = bits[q / 64] >> q % 64 & 1 ? x[q] : -INFINITY;
-                        const int want = greedy ? (int) (std::max_element(y.begin(), y.end()) - y.begin()) : b(y.data(), Vocab::SIZE);
-                        picks++;
-                        if (want != id) {
-                            bad++;
-                            printf("  picked %d, wanted %d\n", id, want);
-                        }
-                    } else b.seed = a.seed;
-                    if (!m.allow(id)) {
-                        bad++;
-                        break;
-                    }
-                    if (Vocab::ends(id) || id == CALL_END) break;
-                    m.advance(id);
-                    text += t.bytes(id);
-                    continue;
+                    if (states % 4 == 0)
+                        for (int q = 0; q < N_VOCAB; q++)
+                            if ((bits[(size_t) q / 64] >> q % 64 & 1) != m.allow(q)) {
+                                bad++;
+                                if (bad < 5) printf("  mask differs at token %d\n", q);
+                            }
                 }
-                const std::string more = close(m, call);
-                if (more.empty()) {
-                    stuck = true;
+                Allowed ok(m);
+                t0 = clk::now();
+                const int id = greedy ? a.best(x.data(), N_VOCAB, ok) : a(x.data(), N_VOCAB, ok);
+                const double d = ms(t0);
+                if (a.top_k) {
+                    pick_worst = std::max(pick_worst, d);
+                    pick_total += d;
+                    pick_n++;
+                }
+                if (k % 3 == 0) {
+                    const auto bits = m.mask();
+                    for (size_t q = 0; q < y.size(); q++) y[q] = bits[q / 64] >> q % 64 & 1 ? x[q] : -INFINITY;
+                    const int want = greedy ? (int) (std::max_element(y.begin(), y.end()) - y.begin()) : b(y.data(), N_VOCAB);
+                    picks++;
+                    if (want != id) {
+                        bad++;
+                        printf("  picked %d, wanted %d\n", id, want);
+                    }
+                } else b.seed = a.seed;
+                if (!m.allow(id)) {
+                    bad++;
                     break;
                 }
-                text += more;
+                if (is_end(id) || id == CALL_END) break;
+                m.advance(id);
+                text += t.bytes(id);
+                continue;
             }
-            runs++;
-            bool ok = !stuck && m.allow(call ? CALL_END : END);
-            Json v;
-            if (ok) try {
-                    if (call) {
-                        Call c;
-                        ok = read_call(text, tools, c);
-                        v = c.args;
-                    } else v = Json::parse(text);
-                    if (ok && i) {
-                        const Json & r = call ? *tools[0].find("function")->find("parameters") : j;
-                        ok = valid(v, r, r);
-                    }
-                } catch (const std::exception &) { ok = false; }
-            if (!ok) {
-                bad++;
-                if (bad < 5) printf("  wrong result %.300s\n  for %.600s\n", text.c_str(), s.c_str());
-            } else if (out)
-                fprintf(out, "{\"schema\":%s,\"value\":%s,\"text\":%s}\n", i ? s.c_str() : "{\"type\":\"object\"}", v.dump().c_str(),
-                    call ? "null" : Json::quote(text).c_str());
+            const std::string more = close(m, call);
+            if (more.empty()) {
+                stuck = true;
+                break;
+            }
+            text += more;
         }
-        std::sort(times.begin(), times.end());
-        char info[400];
-        snprintf(info, sizeof info,
-            "%d results, %d picks compared; %d masks: mean %.2f, median %.3f, max %.2f ms; %ld picks (top_k 20, no mask made beforehand): mean %.3f, max %.2f "
-            "ms",
-            runs, picks, states, total / states, times[times.size() / 2], worst, pick_n, pick_total / (double) pick_n, pick_worst);
-        check("masks, picks and generated values", !bad, info);
+        runs++;
+        bool ok = !stuck && m.allow(call ? CALL_END : END);
+        Json v;
+        if (ok) try {
+                if (call) {
+                    Call c;
+                    ok = read_call(text, tools, c);
+                    v = c.args;
+                } else v = Json::parse(text);
+                if (ok && i) {
+                    const Json & r = call ? *tools[0].find("function")->find("parameters") : j;
+                    ok = valid(v, r, r);
+                }
+            } catch (const std::exception &) { ok = false; }
+        if (!ok) {
+            bad++;
+            if (bad < 5) printf("  wrong result %.300s\n  for %.600s\n", text.c_str(), s.c_str());
+        } else if (out)
+            fprintf(out, "{\"schema\":%s,\"value\":%s,\"text\":%s}\n", i ? s.c_str() : "{\"type\":\"object\"}", v.dump().c_str(),
+                call ? "null" : Json::quote(text).c_str());
     }
-    {   // 長い文字列: 状態が増え続けても、作り直して続けられるか
-        Matcher m(of(R"({"type":"object","properties":{"s":{"type":"string","maxLength":100000}},"required":["s"]})"), vocab);
-        bool ok = feed(m, t.encode("{\"s\": \""));
-        t0 = clk::now();
-        size_t most = 0;
-        for (int i = 0; i < 50000 && ok; i++) {
-            const int id = ids.at(i % 2 ? "a" : "\xe3\x81\x82");
-            ok = m.allow(id) && !m.allow(END);
-            m.advance(id);
-            most = std::max(most, m.states());
-        }
-        const double d = ms(t0) / 50000;
-        t0 = clk::now();
-        m.mask();
-        const double e = ms(t0);
-        ok = ok && feed(m, t.encode("\"}")) && m.allow(END);
-        char info[200];
-        snprintf(info, sizeof info, "%.4f ms per token, at most %zu states, a mask here takes %.2f ms", d, most, e);
-        check("a very long counted string", ok, info);
+    std::sort(times.begin(), times.end());
+    char info[400];
+    snprintf(info, sizeof info,
+        "%d results, %d picks compared; %d masks: mean %.2f, median %.3f, max %.2f ms; %ld picks (top_k 20, no mask made beforehand): mean %.3f, max %.2f "
+        "ms",
+        runs, picks, states, total / states, times[times.size() / 2], worst, pick_n, pick_total / (double) pick_n, pick_worst);
+    check("masks, picks and generated values", !bad, info);
+}
+// 長い文字列: 状態が増え続けても、作り直して続けられるか
+void Suite::long_string() {
+    clk::time_point t0;
+    Matcher m(of(R"({"type":"object","properties":{"s":{"type":"string","maxLength":100000}},"required":["s"]})"), vocab);
+    bool ok = feed(m, t.encode("{\"s\": \""));
+    t0 = clk::now();
+    size_t most = 0;
+    for (int i = 0; i < 50000 && ok; i++) {
+        const int id = ids.at(i % 2 ? "a" : "\xe3\x81\x82");
+        ok = m.allow(id) && !m.allow(END);
+        m.advance(id);
+        most = std::max(most, m.states());
     }
-    {   // 入り組んだ schema で止まらないか
-        t0 = clk::now();
-        Matcher m(of(R"({"anyOf":[{"type":"array","items":{"$ref":"#"}},{"type":"array","items":{"$ref":"#"}},{"type":"string"}]})"), vocab);
-        bool ok = true;
-        for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("["));
-        m.mask();
-        ok = ok && feed(m, t.encode("\"a\"")) && !m.allow(END);
-        for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("]"));
-        const double a = ms(t0);
-        t0 = clk::now();
-        const std::string word(300000, 'x');
-        Matcher w(of("{\"const\":\"" + word + "\"}"), vocab);
-        ok = ok && feed(w, t.encode("\"" + word + "\"")) && w.allow(END);
-        const double b = ms(t0);
-        t0 = clk::now();
-        std::string wide = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"$ref\":\"#/$defs/a0\"}},\"$defs\":{";
-        for (int i = 0; i < 5; i++) {
-            wide += "\"a" + std::to_string(i) + "\":{\"anyOf\":[";
-            for (int k = 0; k < 40; k++)
-                wide += std::string(k ? "," : "") + (i < 4 ? "{\"$ref\":\"#/$defs/a" + std::to_string(i + 1) + "\"}" : "{\"type\":\"integer\"}");
-            wide += "]},";
-        }
-        wide += "\"z\":{}}}";
-        const Json par = Json::parse(wide);
-        const bool vague = schema_kinds(par.find("properties")->find("x"), par) == 0;
-        bool refused = false;
-        try {
-            const Json f = Json::parse("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":" + wide + "}}]");
-            Grammar::make(false, nullptr, read_tools(&f), true);
-        } catch (const Refused & e) { refused = e.status == 400; }
-        const double c = ms(t0);
-        char info[200];
-        snprintf(info, sizeof info, "ambiguous recursion %.0f ms, a const of 300,000 characters %.0f ms, nested choices %.0f ms", a, b, c);
-        check("schemas that could run forever", ok && m.allow(END) && vague && refused && a < 3000 && b < 3000 && c < 3000, info);
+    const double d = ms(t0) / 50000;
+    t0 = clk::now();
+    m.mask();
+    const double e = ms(t0);
+    ok = ok && feed(m, t.encode("\"}")) && m.allow(END);
+    char info[200];
+    snprintf(info, sizeof info, "%.4f ms per token, at most %zu states, a mask here takes %.2f ms", d, most, e);
+    check("a very long counted string", ok, info);
+}
+// 入り組んだ schema で止まらないか
+void Suite::hard_schemas() {
+    clk::time_point t0;
+    t0 = clk::now();
+    Matcher m(of(R"({"anyOf":[{"type":"array","items":{"$ref":"#"}},{"type":"array","items":{"$ref":"#"}},{"type":"string"}]})"), vocab);
+    bool ok = true;
+    for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("["));
+    m.mask();
+    ok = ok && feed(m, t.encode("\"a\"")) && !m.allow(END);
+    for (int i = 0; i < 16; i++) ok = ok && feed(m, t.encode("]"));
+    const double a = ms(t0);
+    t0 = clk::now();
+    const std::string word(300000, 'x');
+    Matcher w(of("{\"const\":\"" + word + "\"}"), vocab);
+    ok = ok && feed(w, t.encode("\"" + word + "\"")) && w.allow(END);
+    const double b = ms(t0);
+    t0 = clk::now();
+    std::string wide = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"x\":{\"$ref\":\"#/$defs/a0\"}},\"$defs\":{";
+    for (int i = 0; i < 5; i++) {
+        wide += "\"a" + std::to_string(i) + "\":{\"anyOf\":[";
+        for (int k = 0; k < 40; k++)
+            wide += std::string(k ? "," : "") + (i < 4 ? "{\"$ref\":\"#/$defs/a" + std::to_string(i + 1) + "\"}" : "{\"type\":\"integer\"}");
+        wide += "]},";
     }
+    wide += "\"z\":{}}}";
+    const Json par = Json::parse(wide);
+    const bool vague = schema_kinds(par.find("properties")->find("x"), par) == 0;
+    bool refused = false;
+    try {
+        const Json f = Json::parse("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":" + wide + "}}]");
+        Grammar::make(false, nullptr, read_tools(&f), true);
+    } catch (const Refused & e) { refused = e.status == 400; }
+    const double c = ms(t0);
+    char info[200];
+    snprintf(info, sizeof info, "ambiguous recursion %.0f ms, a const of 300,000 characters %.0f ms, nested choices %.0f ms", a, b, c);
+    check("schemas that could run forever", ok && m.allow(END) && vague && refused && a < 3000 && b < 3000 && c < 3000, info);
+}
+
+int main(int argc, char ** argv) try {
+    if (argc < 2) return 1;
+    const auto begin = clk::now();
+    FILE * out = argc > 2 ? fopen(argv[2], "wb") : nullptr;
+    Suite s(argv[1], out);
+    printf("vocabulary tree: %zu nodes, loaded in %.0f ms\n", s.vocab.node.size(), ms(begin));
+    s.free_json();
+    s.refusals();
+    s.number_ranges();
+    s.random_schemas();
+    s.tool_calls();
+    s.broken_name();
+    s.order();
+    s.masks_and_picks();
+    s.long_string();
+    s.hard_schemas();
     if (out) fclose(out);
-    printf("%s (%.1f s, %d calls)\n", failed ? "FAILED" : "all passed", ms(begin) * 1e-3, calls_seen);
+    printf("%s (%.1f s, %d calls)\n", failed ? "FAILED" : "all passed", ms(begin) * 1e-3, s.calls_seen);
     return failed > 0;
 } catch (const Refused & e) {
     printf("refused: %s\n", e.message.c_str());

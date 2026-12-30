@@ -93,7 +93,7 @@ static inline void moe_plan(const Moe * m, int T, int e0, int e1, MoeWork * k) {
     k->first = k->pieces;
     for (int e = e0; e < e1; e++) {
         const uint8_t * w = m->expert[e];
-        const Expert x = { w, w + KD * KF * Q4T_BYTES, w + 2 * KD * KF * Q4T_BYTES, D, FF, 0 };
+        const Expert x = { w, w + KD * KF * Q4T_BYTES, w + 2 * KD * KF * Q4T_BYTES, D, 0 };
         for (int a = start[e]; a < start[e + 1]; a += PIECE_T, k->pieces++)   // 入力の置き場所も、2つを交互に使う
             k->piece[k->pieces] = (Piece) { x, k->pieces % 2 * PIECE_T / 32, k->at + a, k->w + a, min_i(PIECE_T, start[e + 1] - a) };
     }
@@ -111,7 +111,7 @@ static inline void gather_input(const hf * x, const int16_t * at, int n, uint8_t
 }
 // 1層分。全スレッドが同じ引数で呼ぶ (id だけが違う)。y [T][D] = 共有 Expert + Expert e0 から e1-1 まで
 static inline void moe_net(
-    const Moe * m, const hf * x, int T, int e0, int e1, hf * y, uint8_t * vtcm, MoeWork * k, const SiluTable * silu, Team * team, int id) {
+    const Moe * m, const hf * x, int T, int e0, int e1, hf * y, uint8_t * vtcm, MoeWork * k, const CurveTable * silu, Team * team, int id) {
     enum { S = N_EXPERT / 32 };
     const int G = groups_of(T);
     hf *vx = (hf *) vtcm, *vy = vx + G * 32 * D;

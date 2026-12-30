@@ -4,7 +4,6 @@
 #include "memory.hpp"
 #include "server.hpp"
 #include <psapi.h>
-#include <cstring>
 namespace qwen4 {
 static const Tokenizer * tk;
 static int wait_ms;
@@ -21,7 +20,7 @@ FreeMemory free_memory() {
 }
 void drop_file_pages() {}
 constexpr size_t FIXED = (35 << 20) / 4;
-static void grow(State & st) {   // 4,096 トークンごとに増やす
+static void grow(State & st) {   // 4,096 トークンごとに増やす (本物は KV_SEG ごと)
     if (!budget) return;
     const size_t n = ((size_t) st.pos + 4095) / 4096 * 4096 * (State::token_bytes(8) / 4);
     if (n <= st.ik[3].size()) return;
@@ -84,7 +83,7 @@ void Model::round(Gen * const * g, int n) {
     if (wait_ms) Sleep((DWORD) wait_ms);
     for (int i = 0; i < n; i++) {
         Gen & x = *g[i];
-        const int t = x.next < (int) x.ft.size() ? x.ft[(size_t) x.next] : 248046;
+        const int t = x.next < (int) x.ft.size() ? x.ft[(size_t) x.next] : IM_END;
         x.next++;
         if (!x.emit(t) || !--x.left) {
             x.done = true;

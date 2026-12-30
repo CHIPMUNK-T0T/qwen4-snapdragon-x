@@ -7,14 +7,15 @@ cd "$(dirname "$0")/../.." || exit 1
 K=$(ls -d $PWD/third_party/hexagon-sdk/*/ | tail -1); K=$(cygpath -m "$K"); H=$(ls -d "$K"/tools/HEXAGON_Tools/*/Tools | tail -1); R=$(cygpath -m "$PWD"); O=build/htp/device; mkdir -p $O; cd $O || exit 1
 I="-I$K/incs -I$K/incs/stddef"; S=$R/tools/htp/device
 "$K/ipc/fastrpc/qaic/bin/qaic.exe" -mdll $I $S/q4npu.idl || exit 1
-"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -fPIC -G0 -Wall -Wno-unused-function $I -I$K/rtos/qurt/computev73/include -I$K/rtos/qurt/computev73/include/qurt -I. -I$S -I$R/src/htp -I$R/tests $S/npu.c -c -o npu.o || exit 1
+"$H/bin/hexagon-clang.exe" -mv73 -O2 -mhvx -mhvx-length=128B -mhmx -fPIC -G0 -Wall -Werror -Wno-unused-function $I -I$K/rtos/qurt/computev73/include -I$K/rtos/qurt/computev73/include/qurt -I. -I$S -I$R/src/htp -I$R/tests $S/npu.c -c -o npu.o || exit 1
 "$H/bin/hexagon-clang.exe" -mv73 -O2 -fPIC -w $I -I. q4npu_skel.c -c -o skel.o || exit 1
 # リンカーは同じ .o からでも違うバイト列を出すことがある。.o が同じなら作り直さない (作り直すと、署名もし直しになる)
 [ -f libq4npu_skel.so ] && [ "$(cat npu.o skel.o | md5sum)" = "$(cat linked 2>/dev/null)" ] || { "$H/bin/hexagon-clang.exe" -mv73 -shared -fPIC -G0 -Wl,-soname,libq4npu_skel.so npu.o skel.o "$H/target/hexagon/lib/v73/G0/pic/libgcc.a" -lc -lm -o libq4npu_skel.so && cat npu.o skel.o | md5sum > linked || exit 1; }
-C="/c/Program Files/LLVM/bin/clang"; "$C.exe" -O1 -w $I -I. -c q4npu_stub.c -o stub.o && "$C++.exe" -std=c++20 -O1 -w -D_CRT_SECURE_NO_WARNINGS $I -I. -I$R/src -I$S $S/host.cpp stub.o -o host.exe || exit 1
+C="/c/Program Files/LLVM/bin/clang"; "$C.exe" -O1 -w $I -I. -c q4npu_stub.c -o stub.o && "$C++.exe" -std=c++20 -O1 -w -D_CRT_SECURE_NO_WARNINGS $I -I. -I$R/src -I$R/tests -I$S $S/host.cpp stub.o -o host.exe || exit 1
 [ "$1" = build ] && exit 0
 D=$(ls /c/Windows/System32/DriverStore/FileRepository/qcnspmcdm8380.inf_arm64_*/libcdsprpc.dll | tail -1)
 V=$(ls $R/build/htp/{v[0-9],q[123],h[12],n[12]}.bin 2>/dev/null)
+[ -n "$1" ] || [ "$(echo "$V" | wc -l)" = 14 ] || { echo "run tools/htp/sim.sh first: it makes the 14 files to check"; exit 1; }
 if [ "$1" = moe ] || [ "$1" = delta ]; then   # 入力は、エンジンが p512.tok の全 512 トークンで計算した層 20 の値。正解のファイルを作る htp_vectors*.exe は、先に sim.sh を流して作っておく
   B=$R/build/htp; M=$R/models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf; V="--layer $B/${1}20.bin"
   [ -f $B/ffn_all-20.bin ] && [ -f $B/hc_all-20.bin ] || { $R/build/release/qwen4.exe $M $R/results/engine/p512.tok --dump $B/dump.bin --dump-from 0 | tail -1; mkdir -p $B/all

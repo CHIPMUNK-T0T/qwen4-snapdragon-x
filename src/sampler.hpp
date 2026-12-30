@@ -17,8 +17,8 @@ struct AnyWord {
 class Sampler {
 public:
     float temperature = 1.0f, top_p = 0.95f;
-    int top_k = 20;
-    uint64_t seed = 0;   // top_k = 0: 制限なし
+    int top_k = 20;   // 0: 制限なし
+    uint64_t seed = 0;
     // n は16の倍数。ok: 選んでよい語。選べない語の logits を -∞ にしてから選ぶのと同じ結果になる
     template <class Ok = AnyWord> int operator()(const float * x, int n, Ok ok = {}) {
         const double u = uniform();

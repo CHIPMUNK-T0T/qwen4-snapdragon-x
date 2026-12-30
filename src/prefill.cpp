@@ -1,4 +1,4 @@
-// 入力文をまとめて計算する。各式と足す順序は step と同じで、結果もビット単位で一致する (main の --check で確かめる)。
+// 入力文をまとめて計算する。各式と足す順序は step と同じで、結果もビット単位で一致する (probe.cpp の --check で確かめる)。
 #include "ops.hpp"
 
 namespace qwen4 {
@@ -13,7 +13,7 @@ void Model::bmul(const BJob * js, int n) {
         for (int i = a; i < b; i++) {
             const Task & t = tasks_[i];
             const BJob & j = js[t.job];
-            mul_tile(j.a, t.g0, t.g1, j.x->view(), j.y + t.g0 * j.a.rows(), j.ld);
+            mul_groups(j.a, t.g0, t.g1, j.x->view(), j.y + t.g0 * j.a.rows(), j.ld);
         }
     });
 }
@@ -48,7 +48,7 @@ void Model::bhc(const Hc & h, int T, const float * res, float * x, float * injec
         gate.resize((size_t) T * 64 * HC);
         if (h.up.tiled()) {
             for (int c = a; c < b; c++) {
-                for (int s = 0; s < HC; s++) mul_tile(h.up, s * (D / 32) + c * 2, s * (D / 32) + c * 2 + 2, bi2_.view(), &gate[s * 64], 64 * HC);
+                for (int s = 0; s < HC; s++) mul_groups(h.up, s * (D / 32) + c * 2, s * (D / 32) + c * 2 + 2, bi2_.view(), &gate[s * 64], 64 * HC);
                 for (int t = 0; t < T; t++)
                     for (int i = 0; i < 64; i += 4) {
                         float32x4_t sum = vdupq_n_f32(0);
@@ -60,7 +60,7 @@ void Model::bhc(const Hc & h, int T, const float * res, float * x, float * injec
             return;
         }
         for (int c = a; c < b; c++) {
-            mul_tile(h.up, c * 64, c * 64 + 64, bi2_.view(), gate.data(), 64 * HC);
+            mul_groups(h.up, c * 64, c * 64 + 64, bi2_.view(), gate.data(), 64 * HC);
             for (int t = 0; t < T; t++)
                 for (int i = 0; i < 64; i += 4) {
                     float32x4_t sum = vdupq_n_f32(0);
@@ -127,17 +127,17 @@ void Model::bdelta(const Span * sp, int ns, int il, int T, const float * x, floa
     b_.a.resize(T * W);
     b_.b.resize((size_t) T * 2 * GDN_V);
     b_.c.resize((size_t) T * GDN_VAL);
-    float *qkvz_ = b_.a.data(), *ba_ = b_.b.data(), *core_ = b_.c.data();
+    float *all_qkvz = b_.a.data(), *all_ba = b_.b.data(), *all_core = b_.c.data();   // 全会話分
     bprep(bi_, x, D, D, T, { l.qkvz.type, l.ba.type }, [](int) {});
-    bmul({ { l.qkvz, &bi_, qkvz_, W }, { l.ba, &bi_, ba_, 2 * GDN_V } });
+    bmul({ { l.qkvz, &bi_, all_qkvz, W }, { l.ba, &bi_, all_ba, 2 * GDN_V } });
     prof.mark(Prof::GDN_IN);
     pool_.chunks(GDN_K * ns, 1, [&](int from, int to) {
         for (int item = from; item < to; item++) {   // (会話, ヘッドの組) に分ける。以下は1つの会話の T トークン分
             const Span & span = sp[item / GDN_K];
             State & st = *span.st;
-            const int T = span.T, a = item % GDN_K, b = a + 1, P = st.pending;
+            const int T = span.T, h = item % GDN_K, P = st.pending;
             State::Update &old = st.upd[st.cur][il], &neu = st.upd[!st.cur][il];
-            float *qkvz = qkvz_ + span.at * W, *ba = ba_ + (size_t) span.at * 2 * GDN_V, *core = core_ + (size_t) span.at * GDN_VAL;
+            float *qkvz = all_qkvz + span.at * W, *ba = all_ba + (size_t) span.at * 2 * GDN_V, *core = all_core + (size_t) span.at * GDN_VAL;
             auto hist = [&](int t) -> const float * { return t >= 0 ? qkvz + t * W : &st.conv[il][(size_t) ((st.pos + t + CONV_RING) % CONV_RING) * GDN_CH]; };
             thread_local std::vector<float> buf;
             thread_local std::vector<float16_t> qk;
@@ -155,41 +155,39 @@ void Model::bdelta(const Span * sp, int ns, int il, int T, const float * x, floa
                 for (int t = 0; t < T; t++) gdn_unit(val + (size_t) t * GDN_DIM, o + (size_t) t * GDN_DIM);
             };
             std::vector<float> beta(T), dm(T);
-            for (int h = a; h < b; h++) {
-                conv(h * GDN_DIM, val);
-                unit(q);
-                conv(GDN_QK + h * GDN_DIM, val);
-                unit(k);
-                if (spec) memcpy(&neu.k[(size_t) h * SPEC_MAX * GDN_DIM], k, (size_t) T * GDN_DIM * 2);
-                for (int v = h; v < GDN_V; v += GDN_K) {
-                    conv(2 * GDN_QK + v * GDN_DIM, val);
-                    float16_t * s = &st.s[il][(size_t) v * GDN_DIM * GDN_DIM];
-                    float * o = core + v * GDN_DIM;
+            conv(h * GDN_DIM, val);
+            unit(q);
+            conv(GDN_QK + h * GDN_DIM, val);
+            unit(k);
+            if (spec) memcpy(&neu.k[(size_t) h * SPEC_MAX * GDN_DIM], k, (size_t) T * GDN_DIM * 2);
+            for (int v = h; v < GDN_V; v += GDN_K) {
+                conv(2 * GDN_QK + v * GDN_DIM, val);
+                float16_t * s = &st.s[il][(size_t) v * GDN_DIM * GDN_DIM];
+                float * o = core + v * GDN_DIM;
+                for (int t = 0; t < T; t++) {
+                    const float * u = ba + (size_t) t * 2 * GDN_V;
+                    beta[t] = sigmoid(u[v]);
+                    dm[t] = gdn_decay(u[GDN_V + v] + l.dt[v], l.a[v]);
+                    if (spec) neu.dm[(size_t) v * SPEC_MAX + t] = (float16_t) dm[t];
+                }
+                for (int j = 0; j < GDN_DIM; j += 4) {
+                    float16_t *r = s + j * GDN_DIM, tmp[4 * GDN_DIM], *w = spec ? tmp : r;   // 4行ずつ全トークン分を進めるので、状態の読み書きは1回で済む
+                    const size_t at = ((size_t) v * GDN_DIM + j) * SPEC_MAX;
+                    float32x4_t dot = P ? gdn_begin(r, w, P, &old.k[(size_t) h * SPEC_MAX * GDN_DIM], &old.e[at], &old.dm[(size_t) v * SPEC_MAX], k)
+                                        : gdn_begin(r, w, 0, nullptr, nullptr, nullptr, k);
                     for (int t = 0; t < T; t++) {
-                        const float * u = ba + (size_t) t * 2 * GDN_V;
-                        beta[t] = sigmoid(u[v]);
-                        dm[t] = gdn_decay(u[GDN_V + v] + l.dt[v], l.a[v]);
-                        if (spec) neu.dm[(size_t) v * SPEC_MAX + t] = (float16_t) dm[t];
+                        const float16_t *kt = k + (size_t) t * GDN_DIM, *qt = q + (size_t) t * GDN_DIM;
+                        const float16x4_t e = vcvt_f16_f32(gdn_error(val + (size_t) t * GDN_DIM + j, dot, dm[t], beta[t]));
+                        if (spec) vst1_f16(&neu.e[at + t * 4], e);
+                        const float32x4_t sum = t + 1 < T ? gdn_step<true>(w, kt, qt, kt + GDN_DIM, e, (float16_t) dm[t], dot)
+                                                          : gdn_step<false>(w, kt, qt, nullptr, e, (float16_t) dm[t], dot);
+                        vst1q_f32(o + (size_t) t * GDN_VAL + j, vdivq_f32(sum, vdupq_n_f32(std::sqrt((float) GDN_DIM))));
                     }
-                    for (int j = 0; j < GDN_DIM; j += 4) {
-                        float16_t *r = s + j * GDN_DIM, tmp[4 * GDN_DIM], *w = spec ? tmp : r;   // 4行ずつ全トークン分を進めるので、状態の読み書きは1回で済む
-                        const size_t at = ((size_t) v * GDN_DIM + j) * SPEC_MAX;
-                        float32x4_t dot = P ? gdn_begin(r, w, P, &old.k[(size_t) h * SPEC_MAX * GDN_DIM], &old.e[at], &old.dm[(size_t) v * SPEC_MAX], k)
-                                            : gdn_begin(r, w, 0, nullptr, nullptr, nullptr, k);
-                        for (int t = 0; t < T; t++) {
-                            const float16_t *kt = k + (size_t) t * GDN_DIM, *qt = q + (size_t) t * GDN_DIM;
-                            const float16x4_t e = vcvt_f16_f32(gdn_error(val + (size_t) t * GDN_DIM + j, dot, dm[t], beta[t]));
-                            if (spec) vst1_f16(&neu.e[at + t * 4], e);
-                            const float32x4_t sum = t + 1 < T ? gdn_step<true>(w, kt, qt, kt + GDN_DIM, e, (float16_t) dm[t], dot)
-                                                              : gdn_step<false>(w, kt, qt, nullptr, e, (float16_t) dm[t], dot);
-                            vst1q_f32(o + (size_t) t * GDN_VAL + j, vdivq_f32(sum, vdupq_n_f32(std::sqrt((float) GDN_DIM))));
-                        }
-                    }
-                    for (int t = 0; t < T; t++) {
-                        float * p = o + (size_t) t * GDN_VAL;
-                        rms_norm(p, l.gnorm, p, GDN_DIM);
-                        gate(p, qkvz + t * W + GDN_CH + v * GDN_DIM, GDN_DIM);
-                    }
+                }
+                for (int t = 0; t < T; t++) {
+                    float * p = o + (size_t) t * GDN_VAL;
+                    rms_norm(p, l.gnorm, p, GDN_DIM);
+                    gate(p, qkvz + t * W + GDN_CH + v * GDN_DIM, GDN_DIM);
                 }
             }
         }
@@ -197,18 +195,17 @@ void Model::bdelta(const Span * sp, int ns, int il, int T, const float * x, floa
     for (int i = 0; i < ns; i++) {
         const Span & q = sp[i];
         for (int t = std::max(0, q.T - CONV_RING); t < q.T; t++)
-            memcpy(&q.st->conv[il][(size_t) ((q.st->pos + t) % CONV_RING) * GDN_CH], qkvz_ + (q.at + t) * W, GDN_CH * 4);
+            memcpy(&q.st->conv[il][(size_t) ((q.st->pos + t) % CONV_RING) * GDN_CH], all_qkvz + (q.at + t) * W, GDN_CH * 4);
     }
     prof.mark(Prof::GDN_CORE);
-    bprep(bi_, core_, GDN_VAL, GDN_VAL, T, { l.out.type }, [](int) {});
+    bprep(bi_, all_core, GDN_VAL, GDN_VAL, T, { l.out.type }, [](int) {});
     bmul({ { l.out, &bi_, y, D } });
     prof.mark(Prof::GDN_OUT);
 }
 
 void Model::battn(const Span * sp, int ns, int il, int T, const float * x, float * y) {
     const Layer & l = l_[il];
-    constexpr int KVD = KV_HEADS * HEAD_DIM, QG = HEADS * HEAD_DIM * 2, IQ = IDX_HEADS * IDX_DIM,
-                  O = HEADS * HEAD_DIM;   // Span の from より前の位置は参照しない (MTP 層のキャッシュが途中から始まるとき)
+    constexpr int KVD = KV_HEADS * HEAD_DIM, QG = HEADS * HEAD_DIM * 2, IQ = IDX_HEADS * IDX_DIM, O = HEADS * HEAD_DIM;
     b_.a.resize((size_t) T * QG);
     b_.b.resize((size_t) T * IQ);
     b_.c.resize((size_t) T * O);
@@ -343,8 +340,8 @@ void Model::bmoe(int il, int T, const float * x, float * y) {
                 in.pair(i, mg.type);
                 if (mu.type != mg.type) in.pair(i, mu.type);
             }
-            mul_tile(mg, 0, mg.groups(), in.view(), g.data(), FF);
-            mul_tile(mu, 0, mu.groups(), in.view(), u.data(), FF);
+            mul_groups(mg, 0, mg.groups(), in.view(), g.data(), FF);
+            mul_groups(mu, 0, mu.groups(), in.view(), u.data(), FF);
             mid.size(FF, k.n);
             for (int i = 0; i < k.n; i++) {
                 glu(&g[(size_t) i * FF], &u[(size_t) i * FF], FF);
@@ -352,7 +349,7 @@ void Model::bmoe(int il, int T, const float * x, float * y) {
                 mid.in[i].prepare(md.type);
             }
             for (int i = 0; i < k.n; i += 2) mid.pair(i, md.type);
-            mul_tile(md, 0, md.groups(), mid.view(), out.data(), D);
+            mul_groups(md, 0, md.groups(), mid.view(), out.data(), D);
             for (int i = 0; i < k.n; i++) memcpy(o + (size_t) at[i] * D, &out[(size_t) i * D], D * 4);
         }
     });
@@ -437,12 +434,13 @@ void Model::blayers(Span * sp, int ns, bool spec) {
         bmoe(il, T, x, y);
         badd(T);
     }
+    // 反映待ちは bdelta の中で s に入った。spec の分は accept が個数を決める
     for (int i = 0; i < ns; i++) {
         State & st = *sp[i].st;
         st.pending = 0;
         if (spec) st.cur = !st.cur;
     }
-    prof.mark(Prof::OTHER);   // 反映待ちは bdelta の中で s に入った。spec の分は accept が個数を決める
+    prof.mark(Prof::OTHER);
 }
 
 const float * Model::prefill(State & st, const int32_t * tok, int n, int batch, bool want_logits) {

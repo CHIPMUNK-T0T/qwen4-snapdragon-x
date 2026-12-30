@@ -28,16 +28,14 @@ static void step(double * s, const Head & h, const float * gnorm, double * y) {
     }
     for (int j = 0; j < GDN_DIM; j++) y[j] = y[j] / std::sqrt(sq / GDN_DIM + EPS) * gnorm[j] * sigmoid_d(h.z[j]);
 }
-int main(int argc, char ** argv) {
+static int run(char ** argv, int argc) {
     if (argc != 11) return 1;
     const Gguf g(argv[1]);
     const std::string p = "blk." + std::string(argv[2]) + ".";
     const int rows = atoi(argv[4]), T = atoi(argv[5]), h0 = atoi(argv[6]), h1 = atoi(argv[7]), s0 = atoi(argv[8]), s1 = atoi(argv[9]);
     constexpr int W = GDN_CH + GDN_VAL, WARM = 10;
     std::vector<float> x((size_t) D * T), real((size_t) D * rows);
-    FILE * f = fopen(argv[3], "rb");
-    if (!f || fread(real.data(), 4, real.size(), f) != real.size()) return printf("cannot read %s\n", argv[3]), 1;
-    fclose(f);
+    read_floats(argv[3], real);
     std::mt19937 rng(1);
     std::normal_distribution<float> dist;
     for (int i = 0; i < D * T; i++) x[i] = real[(size_t) (i / D % rows) * D + i % D] * (i / D < rows ? 1 : 1 + 0.1f * dist(rng));
@@ -159,15 +157,17 @@ int main(int argc, char ** argv) {
         const std::vector<float> yc = mul_cpu(wo, core_cpu[t].data());
         for (int i = 0; i < n; i++) want[(size_t) t * n + i] = (float) y[i], cpu[(size_t) t * n + i] = yc[from + i];
     }
-    f = fopen(argv[10], "wb");
-    if (!f) return 1;
-    auto put = [&](const auto & v) { fwrite(v.data(), sizeof(v[0]), v.size(), f); };
-    const int32_t head[6] = { 1, T, h0, h1, s0, s1 };
-    fwrite(head, 4, 6, f);
-    put(x), put(wq.q), put(wo.q);
-    fwrite(bf, 2, (size_t) 2 * GDN_V * D, f);
-    put(conv);
-    fwrite(gnorm, 4, GDN_DIM, f), fwrite(dt, 4, GDN_V, f), fwrite(la, 4, GDN_V, f);
-    put(state), put(hist), put(beta), put(dm), put(want), put(cpu), put(want_s), put(cpu_s);
-    return fclose(f);
+    Out out(argv[10]);
+    const int32_t head[6] = { FILE_DELTA, T, h0, h1, s0, s1 };
+    out.put(head, 6);
+    out.put(x), out.put(wq.q), out.put(wo.q);
+    out.put(bf, (size_t) 2 * GDN_V * D);
+    out.put(conv);
+    out.put(gnorm, GDN_DIM), out.put(dt, GDN_V), out.put(la, GDN_V);
+    out.put(state), out.put(hist), out.put(beta), out.put(dm), out.put(want), out.put(cpu), out.put(want_s), out.put(cpu_s);
+    return 0;
+}
+int main(int argc, char ** argv) try { return run(argv, argc); } catch (const std::exception & e) {
+    printf("%s\n", e.what());
+    return 1;
 }

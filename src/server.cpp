@@ -3,7 +3,6 @@
 #include "http.hpp"
 #include "server.hpp"
 #include "conversations.hpp"
-#include <ws2tcpip.h>
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -47,7 +46,7 @@ public:
     }
 
 private:
-    static Refused bad(const std::string & message, const std::string & param) { return { 400, message, param, "" }; }
+    static Refused bad(const std::string & message, const std::string & param) { return { 400, message, param }; }
     double number(const char * k, double lo, double hi, double otherwise, bool whole = false) const {
         const Json * x = r_.find(k);
         if (!x) return otherwise;
@@ -223,10 +222,9 @@ const char * reason(int status) {
     default: return "Internal Server Error";
     }
 }
-std::string quote_or_null(const std::string & s) { return s.empty() ? "null" : Json::quote(s); }
 std::string error_json(const Refused & r) {
     return "{\"error\":{\"message\":" + Json::quote(r.message) + ",\"type\":\"" + (r.status < 500 ? "invalid_request_error" : "server_error")
-        + "\",\"param\":" + quote_or_null(r.param) + ",\"code\":" + quote_or_null(r.code) + "}}";
+        + "\",\"param\":" + Json::quote_or_null(r.param) + ",\"code\":" + Json::quote_or_null(r.code) + "}}";
 }
 // 返り値: この接続を使い続けるか
 bool answer(Connection & c, int status, const std::string & body, bool keep) {
@@ -319,14 +317,14 @@ private:
         return chunk("data: [DONE]\n\n") && !q_.old && c_.send("0\r\n\r\n") && q_.keep;
     }
     bool fail(const std::string & why) {
-        const Refused e{ j_.error, why, "", "" };
+        const Refused e{ j_.error, why };
         if (!a_.stream) throw e;
         chunk("data: " + error_json(e) + "\n\n");
         return false;
     }
     bool delta(const std::string & d, const std::string & finish = "") {
-        return chunk("data: " + head("chat.completion.chunk") + "\"choices\":[{\"index\":0,\"delta\":{" + d + "},\"finish_reason\":" + quote_or_null(finish)
-            + (finish.empty() ? "" : faults()) + "}]" + (a_.usage ? ",\"usage\":null" : "") + "}\n\n");
+        return chunk("data: " + head("chat.completion.chunk") + "\"choices\":[{\"index\":0,\"delta\":{" + d
+            + "},\"finish_reason\":" + Json::quote_or_null(finish) + (finish.empty() ? "" : faults()) + "}]" + (a_.usage ? ",\"usage\":null" : "") + "}\n\n");
     }
     bool chunk(const std::string & s) {
         if (q_.old) return c_.send(s);
@@ -442,7 +440,7 @@ private:
             try {
                 go = route(c, q);
             } catch (const Refused & r) { go = answer(c, r.status, error_json(r), q.keep); } catch (const std::exception & e) {
-                go = answer(c, 500, error_json({ 500, e.what(), "", "" }), false);
+                go = answer(c, 500, error_json({ 500, e.what() }), false);
             }
         }
     }
@@ -457,9 +455,9 @@ private:
         return (q.has("host") ? local(q.value("host")) : q.old) && (!q.has("origin") || local(q.value("origin")));
     }
     bool route(Connection & c, const Request & q) {
-        if (!from_here(q)) throw Refused{ 403, "only requests from this PC are allowed", "", "" };
+        if (!from_here(q)) throw Refused{ 403, "only requests from this PC are allowed" };
         auto need = [&](const char * method) {
-            if (q.method != method) throw Refused{ 405, std::string("use ") + method, "", "" };
+            if (q.method != method) throw Refused{ 405, std::string("use ") + method };
         };
         if (q.path == "/v1/chat/completions") {
             need("POST");
@@ -471,7 +469,7 @@ private:
         if (q.path == "/health") body = "{\"status\":\"ok\"}";
         else if (q.path == "/v1/models") body = "{\"object\":\"list\",\"data\":[" + model + "]}";
         else if (q.path == std::string("/v1/models/") + MODEL) body = model;
-        else throw Refused{ 404, "unknown path " + q.path, "", "" };
+        else throw Refused{ 404, "unknown path " + q.path };
         need("GET");
         return answer(c, 200, body, q.keep);
     }
@@ -479,12 +477,12 @@ private:
         Json r;
         try {
             r = Json::parse(q.body);
-        } catch (const std::exception & e) { throw Refused{ 400, e.what(), "", "" }; }
-        if (r.kind != Json::OBJ) throw Refused{ 400, "the request must be a JSON object", "", "" };
+        } catch (const std::exception & e) { throw Refused{ 400, e.what() }; }
+        if (r.kind != Json::OBJ) throw Refused{ 400, "the request must be a JSON object" };
         const Ask a = AskReader(r, t_, o_, replies_).read();
         {
             std::lock_guard l(mu_);
-            if (stopping || queue_.size() >= MAX_WAITING) throw Refused{ 503, "too many requests are waiting", "", "" };
+            if (stopping || queue_.size() >= MAX_WAITING) throw Refused{ 503, "too many requests are waiting" };
             queue_.push_back(a.job);
         }
         cv_.notify_all();

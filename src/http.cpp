@@ -1,11 +1,12 @@
 #include "http.hpp"
-#include "chat.hpp"
+#include "refused.hpp"
+#include <algorithm>
 #include <charconv>
 
 namespace qwen4 {
 static constexpr size_t MAX_HEAD = 65536, MAX_BODY = 64 << 20;
 
-[[noreturn]] static void bad(const char * m) { throw Refused{ 400, m, "", "" }; }
+[[noreturn]] static void bad(const char * m) { throw Refused{ 400, m }; }
 static bool blank(char c) { return c == ' ' || c == '\t'; }
 static std::string_view trim(std::string_view s) {
     while (!s.empty() && blank(s.front())) s.remove_prefix(1);
@@ -71,7 +72,7 @@ bool Connection::more(int seconds) {
 }
 void Connection::need(size_t n) {
     while (in_.size() < n)
-        if (!more(30)) throw Refused{ 408, "request timed out", "", "" };
+        if (!more(30)) throw Refused{ 408, "request timed out" };
 }
 size_t Connection::line_end(size_t limit, const char * error) {
     for (;;) {
@@ -84,10 +85,10 @@ size_t Connection::line_end(size_t limit, const char * error) {
 bool Connection::read(Request & r) {
     r = {};
     while (in_.find("\r\n\r\n") == std::string::npos) {
-        if (in_.size() > MAX_HEAD) throw Refused{ 431, "request headers are too large", "", "" };
+        if (in_.size() > MAX_HEAD) throw Refused{ 431, "request headers are too large" };
         if (more(in_.empty() ? 60 : 30)) continue;
         if (in_.empty() || stopping_ || gone_) return false;
-        throw Refused{ 408, "request timed out", "", "" };
+        throw Refused{ 408, "request timed out" };
     }
     read_head(r);
     const bool chunked = r.has("transfer-encoding");
@@ -96,7 +97,7 @@ bool Connection::read(Request & r) {
     if (chunked) read_chunks(r.body);
     else if (r.has("content-length")) {
         const size_t n = length(r.value("content-length"), 10);
-        if (n > MAX_BODY) throw Refused{ 413, "the request is too large", "", "" };
+        if (n > MAX_BODY) throw Refused{ 413, "the request is too large" };
         need(n);
         r.body = in_.substr(0, n);
         in_.erase(0, n);
@@ -135,7 +136,7 @@ void Connection::read_chunks(std::string & body) {
     for (;;) {
         size_t p = line_end(1024, "malformed chunk");
         const size_t n = length(std::string_view(in_).substr(0, std::min(p, in_.find(';'))), 16);
-        if (n > MAX_BODY || body.size() + n > MAX_BODY) throw Refused{ 413, "the request is too large", "", "" };
+        if (n > MAX_BODY || body.size() + n > MAX_BODY) throw Refused{ 413, "the request is too large" };
         in_.erase(0, p + 2);
         if (!n) {   // 終わり。後ろに付く見出しは読み捨てる
             do {

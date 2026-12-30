@@ -11,16 +11,15 @@ static int run(char ** argv, int argc) {
     if (P < PLE_HIST) return printf("the first position is too small\n"), 1;
     std::vector<float> res((size_t) HCD * N), e((size_t) D * N);
     std::vector<int32_t> tok(N);
-    FILE * f = fopen(argv[3], "rb");
-    if (!f || fread(res.data(), 4, res.size(), f) != res.size()) return printf("cannot read %s\n", argv[3]), 1;
-    fclose(f);
-    if (!(f = fopen(argv[2], "r"))) return 1;
+    read_floats(argv[3], res);
+    FILE * f = fopen(argv[2], "r");
+    if (!f) return printf("cannot read %s\n", argv[2]), 1;
     for (auto & t : tok)
         if (fscanf(f, "%d", &t) != 1) return printf("too few tokens\n"), 1;
     fclose(f);
     const auto mult = g.ints("qwen4exp.ple.layer_multipliers"), off = g.ints("qwen4exp.ple.head_offsets"), size = g.ints("qwen4exp.ple.head_vocab_sizes");
     const int64_t eos = g.ints("qwen4exp.ple.eos_token_id")[0];
-    const Tensor & table = g.get("per_layer_token_embd.weight", PLE_DIM, 160003584);
+    const Tensor & table = g.get("per_layer_token_embd.weight", PLE_DIM, PLE_ROWS);
     for (int t = 0; t < N; t++) {   // Model::ngram と同じ
         int64_t ctx[PLE_NGRAM] = { tok[t] };
         bool cut = false;
@@ -93,15 +92,11 @@ static int run(char ** argv, int argc) {
     std::vector<float16_t> hc(4 * HCD);   // [4][4 * D]
     for (int i = 0; i < HCD; i++)
         for (int k = 0; k < 4; k++) hc[(size_t) k * HCD + i] = (float16_t) conv[(size_t) i * 4 + k];
-    f = fopen(argv[8], "wb");
-    if (!f) return 1;
-    const int32_t head[8] = { 4, P, T, s0, s1 };
-    auto put = [&](const auto * p, size_t n) { fwrite(p, sizeof *p, n, f); };
-    put(head, 8), put(&e[(size_t) P * D], (size_t) T * D), put(&res[(size_t) P * HCD], (size_t) T * HCD);
-    put(wk.q.data(), wk.q.size()), put(wv.q.data(), wv.q.size()), put(nk, HCD), put(nq, HCD), put(nc, HCD), put(hc.data(), hc.size()),
-        put(ring.data(), ring.size());
-    put(want.data(), want.size()), put(cpu.data(), cpu.size()), put(last.data(), last.size());
-    fclose(f);
+    Out out(argv[8]);
+    const int32_t head[8] = { FILE_NGRAM, P, T, s0, s1 };
+    out.put(head, 8), out.put(&e[(size_t) P * D], (size_t) T * D), out.put(&res[(size_t) P * HCD], (size_t) T * HCD);
+    out.put(wk.q), out.put(wv.q), out.put(nk, HCD), out.put(nq, HCD), out.put(nc, HCD), out.put(hc), out.put(ring);
+    out.put(want), out.put(cpu), out.put(last);
     return 0;
 }
 int main(int argc, char ** argv) try { return run(argv, argc); } catch (const std::exception & e) {

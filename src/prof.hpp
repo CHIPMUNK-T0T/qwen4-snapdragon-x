@@ -3,22 +3,23 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+
 namespace qwen4 {
 using Clock = std::chrono::steady_clock;
 inline double seconds(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
-}
+
 struct Prof {
     enum Id { HC, GDN_IN, GDN_CORE, GDN_OUT, QSA, ROUTER, EXPERTS, PLE, HEAD, DRAFT, OTHER, N };
     bool on = getenv("QWEN4_PROF") != nullptr;
     double t[N] = {};
-    std::chrono::steady_clock::time_point last;
+    Clock::time_point last;
     bool draft = false;   // draft: 先読みの計算中。区間を問わず DRAFT に足す
     void start() {
-        if (on) last = std::chrono::steady_clock::now();
+        if (on) last = Clock::now();
     }
     void mark(Id i) {
         if (!on) return;
-        auto n = std::chrono::steady_clock::now();
+        const auto n = Clock::now();
         t[draft ? DRAFT : i] += std::chrono::duration<double>(n - last).count();
         last = n;
     }
@@ -35,3 +36,4 @@ struct Prof {
         fprintf(stderr, "  %-18s %7.2f ms/token\n", "total", s / tokens * 1e3);
     }
 };
+}

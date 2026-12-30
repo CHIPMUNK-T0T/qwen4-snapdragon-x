@@ -52,10 +52,6 @@ void Turn::pass() {
 // ---- 要求を1つ進める ----
 Conversations::Conversations(Model & m, Npu * npu, const Tokenizer & t, const ServeOptions & o, Replies & r)
     : m_(m), npu_(npu), t_(t), o_(o), replies_(r), vocab_(t), slots_((size_t) o.slots) {
-    std::vector<int> v;
-    t.encode_format("</think><tool_call></tool_call>", v);
-    if (v.size() != 3) throw std::runtime_error("control tokens are missing");
-    marks_ = { v[0], v[1], v[2] };
     decoder_ = std::thread([this] { decode(); });
 }
 Conversations::~Conversations() {
@@ -91,7 +87,7 @@ std::string Conversations::run(Job & j) {
     const double read_s = seconds(t0);
 
     const auto t1 = Clock::now();
-    ReplyWriter out(j, t_, marks_, replies_);
+    ReplyWriter out(j, t_, replies_);
     Model::SpecStats ss;
     try {
         ss = generate(j, *s.st, logits, out, cpu);
@@ -104,7 +100,7 @@ std::string Conversations::run(Job & j) {
     const std::string end = out.finish();
     fprintf(stderr, "slot %d: %zu tokens (%d kept, %zu read in %.2f s, %d of them on the NPU), %d generated at %.1f tok/s, drafts accepted %d/%d\n",
         (int) (&s - slots_.data()), j.tok.size(), j.cached, j.tok.size() - (size_t) j.cached, read_s, j.by_npu, j.made, j.made / std::max(seconds(t1), 1e-9),
-        std::accumulate(ss.hit, ss.hit + SPEC_MAX, 0), ss.drafted);
+        ss.accepted(), ss.drafted);
     return end;
 }
 
@@ -128,12 +124,12 @@ bool Conversations::make_room(int64_t need, int64_t most, const Slot * keep) {
         uint64_t used;
         int64_t bytes, tokens;
         Slot * slot;
-        Shared * shared;
+        SharedStart * shared;
     };
     std::vector<Old> old;
     for (Slot & s : slots_)
         if (!s.by && s.st && &s != keep) old.push_back({ s.used, held(s), s.st->pos, &s, nullptr });
-    for (Shared & x : shared_) old.push_back({ x.used, (int64_t) x.p->bytes(), (int64_t) x.p->tokens.size(), nullptr, &x });
+    for (SharedStart & x : shared_) old.push_back({ x.used, (int64_t) x.p->bytes(), (int64_t) x.p->tokens.size(), nullptr, &x });
     std::sort(old.begin(), old.end(), [](const Old & a, const Old & b) { return a.used < b.used; });
     const int64_t used = keep_free() + promised();
     int64_t room = free_memory().physical - used, lost = 0;
@@ -154,7 +150,7 @@ bool Conversations::make_room(int64_t need, int64_t most, const Slot * keep) {
         if (old[i].slot) old[i].slot->clear();
         else old[i].shared->p.reset();
     }
-    std::erase_if(shared_, [](const Shared & x) { return !x.p; });
+    std::erase_if(shared_, [](const SharedStart & x) { return !x.p; });
     if (n)
         fprintf(stderr, "dropped %zu old conversations or shared starts (%lld tokens) to make room, %.1f GB free\n", n, (long long) lost,
             free_memory().physical / GB);
@@ -178,9 +174,9 @@ int Conversations::reusable(const Slot & s, const Job & j) {
 bool Conversations::starts_with(const Job & j, const std::vector<int> & tok, const std::vector<Image> & images, size_t n) {
     return n < j.tok.size() && std::equal(tok.begin(), tok.begin() + (ptrdiff_t) n, j.tok.begin()) && same_images(images, j.images, (int) n) == (int) n;
 }
-Conversations::Shared * Conversations::find_shared(const Job & j) {
-    Shared * best = nullptr;
-    for (Shared & x : shared_) {
+Conversations::SharedStart * Conversations::find_shared(const Job & j) {
+    SharedStart * best = nullptr;
+    for (SharedStart & x : shared_) {
         const Prefix & p = *x.p;
         if ((!best || p.tokens.size() > best->p->tokens.size()) && starts_with(j, p.tokens, p.images, p.tokens.size())) best = &x;
     }
@@ -207,7 +203,7 @@ Conversations::Slot & Conversations::choose(const Job & j, int & from, Hold & cp
         }
         for (const Lead & l : leads_)
             if (!l.by->cancel && starts_with(j, l.by->tok, l.by->images, (size_t) l.n)) soon = std::max(soon, l.n);
-        const Shared * b = find_shared(j);
+        const SharedStart * b = find_shared(j);
         const int have = std::max(from, b ? (int) b->p->tokens.size() : 0);
         if (soon <= have && maybe < have + 256) {
             // 控えに戻ると、その先は消える。普通は質問の書き直しなので、それでよい。消える分が長く、使い回せる分より多いときだけ、出だしが同じ別の会話とみなす。
@@ -278,7 +274,7 @@ void Conversations::rewind(Slot & s, int from) {
 int Conversations::begin(Slot & s, const Job & j) {
     s.clear();
     s.st = std::make_unique<State>(o_.ctx, o_.kv);
-    if (Shared * b = find_shared(j)) {
+    if (SharedStart * b = find_shared(j)) {
         b->used = clock_ + 1;
         b->p->load(*s.st);
     }
@@ -290,9 +286,9 @@ void Conversations::share(State & st) {
     m_.commit(st);
     shared_.push_back({ std::make_unique<Prefix>(st), clock_ });
     size_t total = 0;
-    for (const Shared & x : shared_) total += x.p->bytes();
+    for (const SharedStart & x : shared_) total += x.p->bytes();
     while (shared_.size() > 1 && (shared_.size() > SHARE_MAX || total > SHARE_BYTES)) {
-        const auto it = std::min_element(shared_.begin(), shared_.end() - 1, [](const Shared & a, const Shared & b) { return a.used < b.used; });
+        const auto it = std::min_element(shared_.begin(), shared_.end() - 1, [](const SharedStart & a, const SharedStart & b) { return a.used < b.used; });
         total -= it->p->bytes();
         shared_.erase(it);
     }
@@ -429,7 +425,7 @@ Model::SpecStats Conversations::generate(Job & j, State & st, const float * logi
         }
         if (j.no_call) {   // 呼び出しの印だけを選べなくする
             masked.assign(x, x + N_VOCAB);
-            masked[(size_t) marks_.call] = *std::min_element(x, x + N_VOCAB) - 100 * j.sampler.temperature;
+            masked[(size_t) TOOL_CALL] = *std::min_element(x, x + N_VOCAB) - 100 * j.sampler.temperature;
             x = masked.data();
         }
         return j.greedy ? m_.argmax(x, N_VOCAB) : j.sampler(x, N_VOCAB);

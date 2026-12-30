@@ -47,7 +47,6 @@ static double kl(const std::vector<double> & p, const std::vector<double> & q) {
     for (int i = 0; i < N_VOCAB; i++) k += std::exp(p[i]) * (p[i] - q[i]);
     return k;
 }
-static int accepted(const Model::SpecStats & s) { return std::accumulate(s.hit, s.hit + SPEC_MAX, 0); }
 
 // ---- 正しさ ----
 static int check(Session & s) {
@@ -245,10 +244,7 @@ static int npu_repeat(Session & s) {
         const int rows = (int) (hidden.size() / HCD);
         FILE * f = fopen(s.o.npu_logits.c_str(), "wb");
         if (!f) throw std::runtime_error("cannot write the logits");
-        const char name[] = "result_output";
-        const uint32_t len = sizeof name - 1, type = 0;
-        const int64_t ne[4] = { N_VOCAB, rows, 1, 1 };
-        fwrite(&len, 4, 1, f), fwrite(name, 1, len, f), fwrite(&type, 4, 1, f), fwrite(ne, 8, 4, f);
+        write_tensor_head(f, "result_output", N_VOCAB, rows);
         for (int a = 0; a < rows; a += SPEC_MAX) {
             const int c = std::min(SPEC_MAX, rows - a);
             fwrite(s.m.logits(&hidden[(size_t) a * HCD], c), 4, (size_t) c * N_VOCAB, f);
@@ -300,7 +296,8 @@ static int both(Session & s) {
     printf("alone: generates %.1f, reads %.1f tok/s | together: %.1f, %.1f tok/s | same output %d, same state %d\n", g1, r1, g2, r2, out1 == out2, same);
     return out1 != out2 || !same;
 }
-// 先頭 2,048 トークン分の KV を複製して長さだけを作るので、出力の中身に意味はない。
+// 先頭 2,048 トークン分の KV を複製して長さだけを作り、深い位置での速さとメモリを測る。出力の中身に意味はない
+constexpr int DEEP_BASE = 2048, DEEP_ADD = 2048;
 // 同じ行が並ぶと NPU の計算が約2割速く出るので、行の順と検索キーをばらばらにする
 static void shuffle_rows(State & st, int n) {
     std::minstd_rand r(1);
@@ -315,116 +312,130 @@ static void shuffle_rows(State & st, int n) {
             }
     }
 }
-static int deep(Session & s) {
+// b を繰り返して、長さ n の会話を作る
+static void stretch(State & st, const State & b, int n) {
+    constexpr int PIECE = 1024;   // 写す単位。小分けの境目をまたがない
+    static_assert(KV_SEG % PIECE == 0 && DEEP_BASE % PIECE == 0);
+    st.room(n);
+    for (int il = 0; il < N_LAYER; il++) {
+        st.s[il] = b.s[il];
+        st.conv[il] = b.conv[il];
+    }
+    for (int il = 0; il <= MTP_LAYER; il++) {
+        if (!is_attn(il)) continue;
+        for (int a = 0; a < n; a += PIECE) {
+            for (int h = 0; h < KV_HEADS; h++) {
+                memcpy(st.k[il].at(h, a), b.k[il].at(h, a % b.pos), b.k[il].row * PIECE);
+                memcpy(st.v[il].at(h, a), b.v[il].at(h, a % b.pos), b.v[il].row * PIECE);
+            }
+            memcpy(st.ip[il].at(a / POOL), b.ip[il].at(a % b.pos / POOL), (size_t) (PIECE / POOL) * IDX_DIM * 4);
+        }
+        st.ik[il] = b.ik[il];
+    }
+    st.ple = b.ple;
+    for (int a = 0; a < n; a += b.pos) st.tokens.insert(st.tokens.end(), b.tokens.begin(), b.tokens.end());
+    st.pos = st.mtp_pos = n;
+    st.h = b.h;
+    st.h_ok = b.h_ok;
+    shuffle_rows(st, n);
+}
+static void deep_npu(Session & s, State & st, double free_before) {
+    const Npu & npu = *s.npu;
+    double low = 1e9;
+    std::atomic<bool> stop{ false };
+    std::thread watch([&] {
+        while (!stop) {
+            low = std::min(low, free_gb());
+            Sleep(20);
+        }
+    });
+    std::string error;
+    const auto t = Clock::now();
+    try {
+        s.m.read_npu(st, *s.npu, s.tok.data(), DEEP_ADD);
+    } catch (const std::exception & e) { error = e.what(); }
+    const double all = seconds(t);
+    stop = true;
+    watch.join();
+    const double * p = npu.part_s;
+    printf("  NPU: %d tokens in %.2f s (%.1f tok/s), computing %.2f, waking up %.3f, work memory %.2f GB %s\n", DEEP_ADD, all, DEEP_ADD / all, npu.pass_s,
+        npu.begin_s, free_before - low, error.c_str());
+    printf("  hyper-connections %.2f, DeltaNet %.2f, QSA %.2f, MoE %.2f, n-gram %.2f, the rest %.2f s\n", p[0], p[1], p[2], p[3], p[4], p[5]);
+    fflush(stdout);
+}
+// 短い追加をどちらで読むか (src/conversations.cpp の npu_is_better) を決めるための時間
+static void deep_adding(Session & s, State & st) {
     Model & m = s.m;
-    constexpr int B = 2048, ADD = 2048, PIECE = 1024;   // PIECE: 写す単位。小分けの境目をまたがない
-    static_assert(KV_SEG % PIECE == 0 && B % PIECE == 0);
+    const Mark back(st);
+    printf("  adding");
+    for (int c : { 64, 128, 256, 512, 1024 }) {
+        double took[2];
+        for (double & x : took) {
+            const auto t = Clock::now();
+            if (&x == took) m.read_npu(st, *s.npu, s.tok.data(), c);
+            else m.prefill(st, s.tok.data(), c, 128, false);
+            x = seconds(t);
+            m.commit(st);
+            back.restore(st);
+        }
+        printf(" %d: NPU %.2f CPU %.2f s%s", c, took[0], took[1], c == 1024 ? "\n" : ",");
+    }
+}
+static void deep_cpu(Session & s, State & st, Meter & mt) {
+    Model & m = s.m;
+    auto t = Clock::now();
+    m.prefill(st, s.tok.data(), 512, 128);
+    printf("  CPU: reads %.1f tok/s, ", 512 / seconds(t));
+    t = Clock::now();
+    for (int i = 0; i < 32; i++) m.step(st, s.tok[512 + i]);
+    const double g = seconds(t);
+    printf("generates %.1f tok/s (%.1f ms)\n", 32 / g, g / 32 * 1000);
+    constexpr int ROUNDS = 40;
+    double verify = 0, draft = 0;
+    const double limit = mt.cool(3000, 20000);
+    mt.start();
+    unsigned out = 0;
+    m.prof.reset();
+    m.prof.start();
+    for (int i = 0; i < ROUNDS; i++) {   // 先読み2個の1回分に近い: 3個を検証して1個だけ受理し、先読み層に1個入れる
+        const int32_t * x = &s.tok[1024 + i];
+        t = Clock::now();
+        m.verify(st, x, 3);
+        m.accept(st, 1);
+        verify += seconds(t);
+        out = out * 31 + hash(m.hidden(), (size_t) 3 * HCD * 4);
+        if (!st.h_ok || !s.o.draft) continue;
+        if (!i) st.mtp_pos = st.pos - 1;
+        t = Clock::now();
+        m.mtp(st, x, m.hidden(), 1, 0);
+        draft += seconds(t);
+    }
+    printf("  CPU: verifies 3 tokens in %.1f ms, drafts one in %.1f ms (output %08x)\n", verify / ROUNDS * 1e3, draft / ROUNDS * 1e3, out);
+    mt.stop("deep", 3 * ROUNDS);
+    fprintf(stderr, "LIMIT before %.0f after %.0f\n", limit, mt.limit());
+    if (m.prof.on) m.prof.print(ROUNDS);
+    fflush(stdout);
+}
+static int deep(Session & s) {
+    constexpr int B = DEEP_BASE;
     if ((int) s.tok.size() < B + 1) throw std::runtime_error("--deep needs more than 2048 tokens");
     State b(B + 1, s.o.kv);
-    m.prefill(b, s.tok.data(), B, 128, false);
-    m.commit(b);
+    s.m.prefill(b, s.tok.data(), B, 128, false);
+    s.m.commit(b);
     Meter mt;
     for (int n : int_list(s.o.deep, "--deep")) {
         n = n / B * B;
         if (n < B) throw std::runtime_error("bad --deep");
         const double before = free_gb();
-        State st(n + 2 * ADD + 64, s.o.kv);
-        st.room(n);
-        for (int il = 0; il < N_LAYER; il++) {
-            st.s[il] = b.s[il];
-            st.conv[il] = b.conv[il];
-        }
-        for (int il = 0; il <= MTP_LAYER; il++) {
-            if (!is_attn(il)) continue;
-            for (int a = 0; a < n; a += PIECE) {
-                for (int h = 0; h < KV_HEADS; h++) {
-                    memcpy(st.k[il].at(h, a), b.k[il].at(h, a % B), b.k[il].row * PIECE);
-                    memcpy(st.v[il].at(h, a), b.v[il].at(h, a % B), b.v[il].row * PIECE);
-                }
-                memcpy(st.ip[il].at(a / POOL), b.ip[il].at(a % B / POOL), (size_t) (PIECE / POOL) * IDX_DIM * 4);
-            }
-            st.ik[il] = b.ik[il];
-        }
-        st.ple = b.ple;
-        for (int a = 0; a < n; a += B) st.tokens.insert(st.tokens.end(), s.tok.begin(), s.tok.begin() + B);
-        st.pos = st.mtp_pos = n;
-        st.h = b.h;
-        st.h_ok = b.h_ok;
-        shuffle_rows(st, n);
+        State st(n + 2 * DEEP_ADD + 64, s.o.kv);
+        stretch(st, b, n);
         const double after = free_gb();
         printf("depth %d: CPU state %.2f GB\n", n, before - after);
         if (s.npu) {
-            const Npu & npu = *s.npu;
-            double low = 1e9;
-            std::atomic<bool> stop{ false };
-            std::thread watch([&] {
-                while (!stop) {
-                    low = std::min(low, free_gb());
-                    Sleep(20);
-                }
-            });
-            std::string error;
-            const auto t = Clock::now();
-            try {
-                m.read_npu(st, *s.npu, s.tok.data(), ADD);
-            } catch (const std::exception & e) { error = e.what(); }
-            const double all = seconds(t);
-            stop = true;
-            watch.join();
-            const double * p = npu.part_s;
-            printf("  NPU: %d tokens in %.2f s (%.1f tok/s), computing %.2f, waking up %.3f, work memory %.2f GB %s\n", ADD, all, ADD / all, npu.pass_s,
-                npu.begin_s, after - low, error.c_str());
-            printf("  hyper-connections %.2f, DeltaNet %.2f, QSA %.2f, MoE %.2f, n-gram %.2f, the rest %.2f s\n", p[0], p[1], p[2], p[3], p[4], p[5]);
-            fflush(stdout);
+            deep_npu(s, st, after);
+            deep_adding(s, st);
         }
-        if (s.npu) {   // 短い追加をどちらで読むか (src/conversations.cpp の npu_is_better) を決めるための時間
-            const Mark back(st);
-            printf("  adding");
-            for (int c : { 64, 128, 256, 512, 1024 }) {
-                double took[2];
-                for (double & x : took) {
-                    const auto t = Clock::now();
-                    if (&x == took) m.read_npu(st, *s.npu, s.tok.data(), c);
-                    else m.prefill(st, s.tok.data(), c, 128, false);
-                    x = seconds(t);
-                    m.commit(st);
-                    back.restore(st);
-                }
-                printf(" %d: NPU %.2f CPU %.2f s%s", c, took[0], took[1], c == 1024 ? "\n" : ",");
-            }
-        }
-        auto t = Clock::now();
-        m.prefill(st, s.tok.data(), 512, 128);
-        printf("  CPU: reads %.1f tok/s, ", 512 / seconds(t));
-        t = Clock::now();
-        for (int i = 0; i < 32; i++) m.step(st, s.tok[512 + i]);
-        const double g = seconds(t);
-        printf("generates %.1f tok/s (%.1f ms)\n", 32 / g, g / 32 * 1000);
-        constexpr int ROUNDS = 40;
-        double verify = 0, draft = 0;
-        const double limit = mt.cool(3000, 20000);
-        mt.start();
-        unsigned out = 0;
-        m.prof.reset();
-        m.prof.start();
-        for (int i = 0; i < ROUNDS; i++) {   // 先読み2個の1回分に近い: 3個を検証して1個だけ受理し、先読み層に1個入れる
-            const int32_t * x = &s.tok[1024 + i];
-            t = Clock::now();
-            m.verify(st, x, 3);
-            m.accept(st, 1);
-            verify += seconds(t);
-            out = out * 31 + hash(m.hidden(), (size_t) 3 * HCD * 4);
-            if (!st.h_ok || !s.o.draft) continue;
-            if (!i) st.mtp_pos = st.pos - 1;
-            t = Clock::now();
-            m.mtp(st, x, m.hidden(), 1, 0);
-            draft += seconds(t);
-        }
-        printf("  CPU: verifies 3 tokens in %.1f ms, drafts one in %.1f ms (output %08x)\n", verify / ROUNDS * 1e3, draft / ROUNDS * 1e3, out);
-        mt.stop("deep", 3 * ROUNDS);
-        fprintf(stderr, "LIMIT before %.0f after %.0f\n", limit, mt.limit());
-        if (m.prof.on) m.prof.print(ROUNDS);
-        fflush(stdout);
+        deep_cpu(s, st, mt);
     }
     return 0;
 }
@@ -459,6 +470,19 @@ static int multi(Session & s) {
     solo.resize(in.size());
     auto state = [&](size_t i) { return std::make_unique<State>((int) in[i].size() + s.o.n_gen + 1 + SPEC_MAX, s.o.kv); };
     auto read = [&](State & st, size_t i) { return m.prefill(st, in[i].data(), (int) in[i].size(), 128); };
+    auto alone = [&](size_t i) {
+        const auto st = state(i);
+        std::vector<int> out;
+        Model::SpecStats ss;
+        m.generate(
+            *st, read(*st, i), s.o.n_gen, 0,
+            [&](int x) {
+                out.push_back(x);
+                return true;
+            },
+            ss);
+        return out;
+    };
     int bad = 0;
     auto measure = [&](int draft, size_t n, bool late) {   // late: 会話を途中から1本ずつ足す
         std::vector<std::unique_ptr<State>> st;
@@ -501,17 +525,7 @@ static int multi(Session & s) {
         }
         bool same = true;
         for (size_t i = 0; i < n; i++) {
-            if (solo[i].empty()) {
-                const auto one = state(i);
-                Model::SpecStats ss;
-                m.generate(
-                    *one, read(*one, i), s.o.n_gen, 0,
-                    [&](int x) {
-                        solo[i].push_back(x);
-                        return true;
-                    },
-                    ss);
-            }
+            if (solo[i].empty()) solo[i] = alone(i);
             same &= out[i] == solo[i];
         }
         bad += !same;
@@ -562,9 +576,9 @@ static int mtp_bench(Session & s) {
                 fclose(f);
             }
             printf("%s draft %d: %.2f tok/s, %d tokens, %s, accepted %.2f per round, hit", file.c_str(), draft, n / took, n,
-                out == first ? "same output" : "DIFFERENT OUTPUT", ss.rounds ? (double) accepted(ss) / ss.rounds : 0);
-            for (int i = 0; i < draft; i++) printf(" %.0f%%", 100.0 * ss.hit[i] / std::max(1, i ? ss.hit[i - 1] : ss.rounds));
-            printf(" [%d/%d]\n", accepted(ss), ss.drafted);
+                out == first ? "same output" : "DIFFERENT OUTPUT", ss.per_round());
+            for (int i = 0; i < draft; i++) printf(" %.0f%%", 100 * ss.hit_rate(i));
+            printf(" [%d/%d]\n", ss.accepted(), ss.drafted);
             fflush(stdout);
             mt.stop(("d" + std::to_string(draft)).c_str(), n);
             fprintf(stderr, "LIMIT before %.0f after %.0f\n", before, mt.limit());
