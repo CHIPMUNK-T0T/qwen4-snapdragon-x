@@ -7,6 +7,7 @@
 
 namespace qwen4 {
 
+static constexpr int NPU_WAIT = 4;
 static constexpr int SHARE_MIN = 128;   // 出だしの写しを取る間隔の下限
 static constexpr size_t SHARE_MAX = 8, SHARE_BYTES = (size_t) 3 << 30, MARKS = 3;
 static constexpr double GB = 1 << 30;
@@ -326,9 +327,9 @@ void Conversations::encode_images(Job & j, State & st) {
     j.pixels.clear();
 }
 // pos の後の n トークンをどちらで読むか。単独なら速いほう。他の会話が生成中なら、少し遅くても NPU で読んで CPU を空ける。
-// NPU が使用中なら、待つ長さが自分の長さを超えないときだけ待つ (NPU は CPU の約2倍の速さなので、それより待つなら CPU のほうが早く終わる)
+// NPU が使用中でも、待つ長さが自分の長さの NPU_WAIT 倍までなら待つ。CPU で並行して読むと、NPU の読み込みも他の会話の生成も遅くなり、電力量が倍になる (docs/api.md)
 bool Conversations::npu_is_better(int n) {
-    if (npu_turn_.busy()) return n >= o_.npu_min && npu_left_ <= n;
+    if (npu_turn_.busy()) return n >= o_.npu_min && npu_left_ <= NPU_WAIT * (int64_t) n;
     return n >= (cpu_.wanted() || generating() ? o_.npu_min / 4 : o_.npu_min);
 }
 // 先頭から to トークンまで読む。CPU の番を持って呼び、持って戻る

@@ -1,0 +1,10 @@
+# 他に会話が無いとき: 長い入力を送って 2 秒後に、中くらいの質問。old = 1 倍まで待つ、new = 4 倍まで待つ。AC、PC 全体の電力
+# first は送ってから最初の文字まで、end は返答し終わるまで (秒)。new の 2 巡の後に old の 2 巡を測った (交互ではない)
+11:07:05 new {'sec': 33.7, 'watt': 19.5, 'joule': 659, 'other': 0.46} long {'first': 26.3, 'end': 27.9, 'tok': 9424, 'tps': 30.0} mid {'first': 30.4, 'end': 31.7, 'tok': 2528, 'tps': 37.9}
+11:07:46 new {'sec': 33.2, 'watt': 20.2, 'joule': 671, 'other': 0.58} long {'first': 23.8, 'end': 25.0, 'tok': 8643, 'tps': 36.4} mid {'first': 29.7, 'end': 31.2, 'tok': 3111, 'tps': 31.5}
+11:08:59 new {'sec': 33.5, 'watt': 19.6, 'joule': 656, 'other': 0.53} long {'first': 26.2, 'end': 27.7, 'tok': 9424, 'tps': 32.2} mid {'first': 30.3, 'end': 31.5, 'tok': 2528, 'tps': 40.9}
+11:09:40 new {'sec': 33.1, 'watt': 20.2, 'joule': 669, 'other': 0.52} long {'first': 23.7, 'end': 24.9, 'tok': 8643, 'tps': 39.3} mid {'first': 29.7, 'end': 31.1, 'tok': 3111, 'tps': 33.8}
+11:13:53 old {'sec': 27.5, 'watt': 47.0, 'joule': 1292, 'other': 0.5} long {'first': 26.2, 'end': 27.5, 'tok': 9424, 'tps': 36.0} mid {'first': 15.0, 'end': 16.6, 'tok': 2528, 'tps': 31.5}
+11:14:26 old {'sec': 25.2, 'watt': 53.5, 'joule': 1351, 'other': 0.61} long {'first': 24.1, 'end': 25.2, 'tok': 8643, 'tps': 40.2} mid {'first': 19.6, 'end': 21.1, 'tok': 3111, 'tps': 26.3}
+11:15:41 old {'sec': 27.5, 'watt': 46.4, 'joule': 1274, 'other': 0.48} long {'first': 26.1, 'end': 27.5, 'tok': 9424, 'tps': 35.3} mid {'first': 15.0, 'end': 16.5, 'tok': 2528, 'tps': 32.4}
+11:16:15 old {'sec': 25.5, 'watt': 52.8, 'joule': 1346, 'other': 0.55} long {'first': 24.3, 'end': 25.5, 'tok': 8643, 'tps': 39.9} mid {'first': 19.9, 'end': 21.8, 'tok': 3111, 'tps': 21.5}
