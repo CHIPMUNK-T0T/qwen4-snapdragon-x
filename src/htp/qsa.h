@@ -40,15 +40,33 @@ typedef struct {   // スレッドで共有する、VTCM でない作業場所
     HVX_Vector top[QH][QG], sum[QH][QG];   // それまでの最大値 (fp16 [32行] を先頭に) と、重みの和 (fp32)
     hf raw[3 + QT][QID] __attribute__((aligned(128)));   // 検索キーのもと。先頭の3行は前回までの分
     HVX_Vector wn[4][2 * QB];   // 正規化の重み kn、qn、ikn、iqn。タイルの並び
-    uint32_t *sel, *rt;   // sel [T][stride]: 選んだ塊 (1bit ずつ)、rt [T/2][列のタイル]: 合わせた列の中で選んだ塊。2トークン分
-    int32_t * cells;   // 合わせた塊の番号 (昇順)
+    uint32_t *sel, *by, *any,
+        *rt;   // sel [T][stride]: 選んだ塊 (1bit ずつ)、by [stride][組][32]: その行と列を入れ替えたもの、any [組][stride]: 組の誰かが選んだ塊
+    // rt [列のタイル][組][16]: 合わせた列の中で選んだ塊。2トークン分ずつ
+    int32_t * cells;   // 合わせた塊の番号。同じ組が選んだものを続けて並べる (組ごとに要らないタイルを、まるごと省けるように)
+    uint8_t *who, *score;   // who: 塊ごとの、選んだ組 (1bit ずつ)、score: 点数が VTCM に載らないときの置き場所
+    uint16_t (*want)[QG];   // [列][組]: 要るタイル (1bit ずつ)
+    uint8_t seen[QH][QG];   // これまでの列に、要るタイルがあったか
     int stride, n_cells, at_tail[QT / 4 + 2];   // at_tail: この回に埋まる塊が、合わせた列の何番目か
 } QsaWork;
 static inline int qsa_words(int n) { return ((n + 3) / 4 / 32 + 1 + 31) & ~31; }   // 位置 n までの塊を 1bit ずつ持つ語の数。128バイトの倍数
-static inline size_t qsa_room(int n) { return (size_t) qsa_words(n) * 4 * QT + ((size_t) n / 4 + 64) * 4 + ((size_t) n / 32 + 32) * 4 * QT / 2 + 384; }
+static inline size_t qsa_part(int n, int k) {   // sel、by、any、rt、cells、who、want、score のバイト数
+    const size_t row = (size_t) qsa_words(n) * 4, tiles = (size_t) n / 32 + 32;
+    const size_t size[8] = { row * QT, row * QT, row * QG, tiles * 64 * QG, ((size_t) n / 4 + 64) * 4, (size_t) n / 4 + 64, (tiles / CT + 1) * 2 * QG,
+        ((size_t) n / 128 + 2) * 128 * QT / 2 };
+    return (size[k] + 127) & ~(size_t) 127;
+}
+static inline size_t qsa_room(int n) {
+    size_t s = 0;
+    for (int k = 0; k < 8; k++) s += qsa_part(n, k);
+    return s;
+}
 static inline void qsa_work(QsaWork * w, void * room, int n) {   // room: 128 の倍数の番地から qsa_room(n) バイト
+    uint8_t *p = room, *at[8];
+    for (int k = 0; k < 8; k++) at[k] = p, p += qsa_part(n, k);
     w->stride = qsa_words(n);
-    w->sel = room, w->rt = w->sel + (size_t) w->stride * QT, w->cells = (int32_t *) (w->rt + ((size_t) n / 32 + 32) * QT / 2);
+    w->sel = (uint32_t *) at[0], w->by = (uint32_t *) at[1], w->any = (uint32_t *) at[2], w->rt = (uint32_t *) at[3], w->cells = (int32_t *) at[4];
+    w->who = at[5], w->want = (uint16_t (*)[QG]) at[6], w->score = at[7];
 }
 
 // ---- 正規化と回転 (どれもタイルの並びのまま) ----
@@ -191,26 +209,27 @@ static inline void ip_open(const float * ip, int n, uint8_t * dst) {   // 塊 n 
     }
 }
 typedef struct {
-    uint8_t * score;   // [組][塊 32個ごとのタイル]
-    int tiles, from, P;   // tiles: 組の間隔、from: 最初の組、P: 最初のトークンの位置
+    uint8_t * score;   // [2トークンの組][塊 32個ごと] の 128バイト
+    int tiles, P;   // tiles: 塊 32個ごとの数、P: 最初のトークンの位置
 } Scores;
 static inline void then_score(Slot * s, Team * t) {   // 4ヘッドの内積の、負を 0 にした和
     const Scores * o = s->h;
     (void) t;
     for (int g = 0; g < s->mul.G / QIH; g++) {
         const HVX_Vector * x = (const HVX_Vector *) (s->mul.out + g * QIH * HTP_TILE);
-        uint8_t * to = o->score + (size_t) (g * o->tiles + s->k) * HTP_TILE;
+        uint8_t * to = o->score + ((size_t) g * 16 * o->tiles + s->k) * 128;
+        const size_t row = (size_t) o->tiles * 128;
         for (int i = 0; i < 16; i++) {
             HVX_VectorPair a = mulw(Q6_V_vzero(), Q6_V_vzero());
             for (int h = 0; h < QIH; h++) a = addw(a, mulw(Q6_Vhf_vmax_VhfVhf(x[h * 16 + i], Q6_V_vzero()), Q6_Vh_vsplat_R(0x3c00)));
-            ((HVX_Vector *) to)[i] = Q6_Vhf_equals_Wqf32(a);
+            *(HVX_Vector *) (to + i * row) = Q6_Vhf_equals_Wqf32(a);
         }
         // まだ埋まっていない塊は選ばない
-        const int P = o->P + (o->from + g) * 32;
+        const int P = o->P + g * 32;
         if ((s->k + 1) * 32 <= (P + 1) / 4) continue;
         for (int r = 0; r < 32; r++)
             for (int b = (P + r + 1) / 4 > s->k * 32 ? (P + r + 1) / 4 - s->k * 32 : 0; b < 32; b++)
-                ((volatile int16_t *) to)[r / 2 * 64 + b * 2 + (r & 1)] = (int16_t) 0xbc00;
+                ((volatile int16_t *) (to + r / 2 * row))[b * 2 + (r & 1)] = (int16_t) 0xbc00;
     }
 }
 static inline HVX_Vector bits_of(HVX_VectorPred q) {   // 2行 x 32列の判定を 1bit ずつに。語 0 に列 0〜15、語 16 に列 16〜31 (下半分が前の行)
@@ -222,37 +241,55 @@ static inline HVX_Vector bits_of(HVX_VectorPred q) {   // 2行 x 32列の判定�
     for (int r = 32; r >= 4; r /= 2) v = Q6_V_vor_VV(v, Q6_V_vror_VR(v, r));
     return v;
 }
-// 2トークン分の点数 (タイルの列 score の、i 番目のベクトル) から、上位 QTOP 個の塊を選ぶ。同点は番号の小さい方。n: それぞれの塊の数。QTOP 以下なら全部
-static inline void pick(const uint8_t * score, int i, int tiles, const int * n, uint32_t * a, uint32_t * b) {
-    const HVX_Vector * s = (const HVX_Vector *) (score + i * 128);
+// 2トークン分の点数 s [塊 32個ごと] から、上位 QTOP 個の塊を選ぶ。同点は番号の小さい方。n: それぞれの塊の数。QTOP 以下なら全部
+static inline void pick(const HVX_Vector * s, int tiles, const int * n, uint32_t * a, uint32_t * b) {
     const HVX_Vector one = Q6_Vh_vsplat_R(1);
     int lo[2] = { 0, 0 }, hi[2] = { 0x7c01, 0x7c01 },
         have[2] = { n[0], n[1] };   // lo 以上のものが have 個 (QTOP 個以上) ある。hi 以上のものは QTOP 個より少ない
-    while (hi[0] - lo[0] > 1 || hi[1] - lo[1] > 1) {   // 正の fp16 は、整数として比べても順が同じ
-        const int m[2] = { (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2 };
-        const HVX_Vector th = Q6_V_vsplat_R((m[0] - 1) | (m[1] - 1) << 16);
-        HVX_Vector c = Q6_V_vzero();
-        for (int j = 0; j < tiles; j++) c = Q6_Vh_condacc_QVhVh(Q6_Q_vcmp_gt_VhVh(s[j * 16], th), c, one);
-        for (int r = 64; r >= 4; r /= 2) c = Q6_Vh_vadd_VhVh(c, Q6_V_vror_VR(c, r));
-        const uint32_t count = Q6_R_vextract_VR(c, 0);
-        for (int k = 0; k < 2; k++) {
-            const int x = k ? count >> 16 : count & 0xffff;
-            if (hi[k] - lo[k] <= 1) continue;
-            if (x >= QTOP) lo[k] = m[k], have[k] = x;
-            else hi[k] = m[k];
+    while (hi[0] - lo[0] > 1 || hi[1] - lo[1] > 1) {   // 正の fp16 は、整数として比べても順が同じ。1回の読み込みで、間を 5つに分ける
+        int m[4][2];
+        HVX_Vector th[4];
+        for (int q = 0; q < 4; q++) {
+            for (int k = 0; k < 2; k++) m[q][k] = lo[k] + (hi[k] - lo[k]) * (q + 1) / 5;
+            th[q] = Q6_V_vsplat_R(((m[q][0] - 1) & 0xffff) | (uint32_t) (m[q][1] - 1) << 16);
         }
+        const HVX_Vector t0 = th[0], t1 = th[1], t2 = th[2], t3 = th[3];
+        HVX_Vector c0 = Q6_V_vzero(), c1 = c0, c2 = c0, c3 = c0;
+        for (int j = 0; j < tiles; j++) {
+            const HVX_Vector v = s[j];
+            c0 = Q6_Vh_condacc_QVhVh(Q6_Q_vcmp_gt_VhVh(v, t0), c0, one), c1 = Q6_Vh_condacc_QVhVh(Q6_Q_vcmp_gt_VhVh(v, t1), c1, one);
+            c2 = Q6_Vh_condacc_QVhVh(Q6_Q_vcmp_gt_VhVh(v, t2), c2, one), c3 = Q6_Vh_condacc_QVhVh(Q6_Q_vcmp_gt_VhVh(v, t3), c3, one);
+        }
+        HVX_Vector c[4] = { c0, c1, c2, c3 };
+        uint32_t count[4];
+        for (int q = 0; q < 4; q++) {
+            for (int r = 64; r >= 4; r /= 2) c[q] = Q6_Vh_vadd_VhVh(c[q], Q6_V_vror_VR(c[q], r));
+            count[q] = Q6_R_vextract_VR(c[q], 0);
+        }
+        for (int k = 0; k < 2; k++)
+            for (int q = 3; q >= 0 && m[q][k] > lo[k]; q--) {
+                const int x = k ? count[q] >> 16 : count[q] & 0xffff;
+                if (x >= QTOP) {
+                    lo[k] = m[q][k], have[k] = x;
+                    break;
+                }
+                hi[k] = m[q][k];
+            }
     }
     uint32_t * to[2] = { a, b };
     const HVX_Vector ge = Q6_V_vsplat_R((lo[0] - 1 & 0xffff) | (uint32_t) (lo[1] - 1) << 16), gt = Q6_V_vsplat_R(lo[0] | lo[1] << 16);
-    for (int j = 0; j < tiles; j++) {
-        const HVX_Vector v = bits_of(Q6_Q_vcmp_gt_VhVh(s[j * 16], ge));
-        const uint32_t x = Q6_R_vextract_VR(v, 0), y = Q6_R_vextract_VR(v, 64);
-        a[j] = (x & 0xffff) | y << 16, b[j] = x >> 16 | (y & 0xffff0000);
+    for (int j = 0; j < tiles; j += 32) {   // 判定の語 0 と 16 から、前と次のトークンの 32bit を作って、32個ずつ集める
+        HVX_Vector x = Q6_V_vzero(), y = x;
+        for (int i = j; i < j + 32; i++) {
+            const HVX_Vector v = i < tiles ? bits_of(Q6_Q_vcmp_gt_VhVh(s[i], ge)) : Q6_V_vzero(), u = Q6_V_vror_VR(v, 64);
+            x = Q6_V_valign_VVR(Q6_Vh_vshuffe_VhVh(u, v), x, 4), y = Q6_V_valign_VVR(Q6_Vh_vshuffo_VhVh(u, v), y, 4);
+        }
+        *(HVX_Vector *) (a + j) = x, *(HVX_Vector *) (b + j) = y;
     }
     for (int k = 0; k < 2; k++) {
         if (n[k] <= QTOP) continue;
         for (int j = tiles - 1, more = have[k] - QTOP; more > 0; j--) {   // 境目と同点のものを、後ろから外す
-            const HVX_Vector v = bits_of(Q6_Q_vcmp_gt_VhVh(s[j * 16], gt));
+            const HVX_Vector v = bits_of(Q6_Q_vcmp_gt_VhVh(s[j], gt));
             const uint32_t x = Q6_R_vextract_VR(v, 0), y = Q6_R_vextract_VR(v, 64);
             uint32_t same = to[k][j] & ~(k ? x >> 16 | (y & 0xffff0000) : (x & 0xffff) | y << 16);
             for (; same && more > 0; more--) {
@@ -290,21 +327,27 @@ static inline void then_softmax(Slot * s, Team * t) {
     const QsaRun * r = s->h;
     QsaWork * w = r->w;
     const int c = s->k >> 8, h = s->k >> 4 & 15, ga = s->k & 15, G = s->mul.G, J = s->mul.J;
+    const uint64_t want = s->mul.on;
     const HVX_Vector low = Q6_Vh_vsplat_R(0xfbff);   // fp16 の一番小さい値
     for (int g = 0; g < G; g++) {
+        const uint32_t some = want >> 16 * g & 0xffff;
+        if (!some) continue;
+        int at[CT], N = 0;   // 要るタイル (ベクトルの番号で)
+        for (uint32_t x = some; x; x &= x - 1) at[N++] = __builtin_ctz(x) * 16;
+        const int first = !w->seen[h][ga + g];
         uint8_t * S = s->mul.out + g * CT * HTP_TILE;
         const uint8_t * on = r->mask[c & 1] + (size_t) (ga + g) * CT * HTP_TILE;
         // 行を 4 x 2 ずつ、枝分かれを置かずに進める (命令を並べて流せるように。1ベクトルずつだと数倍遅い)
         uint32_t top[32] __attribute__((aligned(128)));   // 2行ずつの最大値
-        *(HVX_Vector *) top = c ? w->top[h][ga + g] : low;
+        *(HVX_Vector *) top = first ? low : w->top[h][ga + g];
         const HVX_Vector before = *(HVX_Vector *) top;
         for (int i = 0; i < 16; i += 4) {
             HVX_Vector * v = (HVX_Vector *) S + i;
             const HVX_Vector * o = (const HVX_Vector *) on + i;
             HVX_Vector m0 = Q6_V_vsplat_R(top[i]), m1 = Q6_V_vsplat_R(top[i + 1]), m2 = Q6_V_vsplat_R(top[i + 2]), m3 = Q6_V_vsplat_R(top[i + 3]);
-#define ON(k) Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), o[j * 16 + (k)])
-            for (int j = 0; j < J; j++) {
-                const HVX_Vector * a = v + j * 16;
+#define ON(k) Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), b[k])
+            for (int j = 0; j < N; j++) {
+                const HVX_Vector *a = v + at[j], *b = o + at[j];
                 m0 = Q6_Vhf_vmax_VhfVhf(m0, Q6_V_vmux_QVV(ON(0), a[0], low)), m1 = Q6_Vhf_vmax_VhfVhf(m1, Q6_V_vmux_QVV(ON(1), a[1], low));
                 m2 = Q6_Vhf_vmax_VhfVhf(m2, Q6_V_vmux_QVV(ON(2), a[2], low)), m3 = Q6_Vhf_vmax_VhfVhf(m3, Q6_V_vmux_QVV(ON(3), a[3], low));
             }
@@ -314,21 +357,21 @@ static inline void then_softmax(Slot * s, Team * t) {
                 top[i + k] = Q6_R_vextract_VR(m[k], 0);
             }
             m0 = Q6_V_vsplat_R(top[i]), m1 = Q6_V_vsplat_R(top[i + 1]), m2 = Q6_V_vsplat_R(top[i + 2]), m3 = Q6_V_vsplat_R(top[i + 3]);
-            for (int j = 0; j < J; j++) {
-                HVX_Vector * a = v + j * 16;
+            for (int j = 0; j < N; j++) {
+                HVX_Vector * a = v + at[j];
+                const HVX_Vector * b = o + at[j];
                 const HVX_Vector x0 = exp64(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a[0], m0))),
                                  x1 = exp64(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a[1], m1)));
                 const HVX_Vector x2 = exp64(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a[2], m2))),
                                  x3 = exp64(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(a[3], m3)));
-                a[0] = Q6_V_vand_VV(o[j * 16 + 0], x0), a[1] = Q6_V_vand_VV(o[j * 16 + 1], x1), a[2] = Q6_V_vand_VV(o[j * 16 + 2], x2),
-                a[3] = Q6_V_vand_VV(o[j * 16 + 3], x3);
+                a[0] = Q6_V_vand_VV(b[0], x0), a[1] = Q6_V_vand_VV(b[1], x1), a[2] = Q6_V_vand_VV(b[2], x2), a[3] = Q6_V_vand_VV(b[3], x3);
             }
 #undef ON
         }
-        // それまでの和に掛ける exp(古い最大値 - 新しい最大値)。最初の列では 0
+        // それまでの和に掛ける exp(古い最大値 - 新しい最大値)。最初は 0
         const HVX_Vector now = *(HVX_Vector *) top;
         w->top[h][ga + g] = now;
-        if (!c) continue;
+        if (first) continue;
         const HVX_Vector keep = exp64(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(before, now)));
         w->sum[h][ga + g] = MULS(MULS(w->sum[h][ga + g], rows_sf(keep)), splat_sf(1.0f / 64));
         *(HVX_Vector *) top = keep;
@@ -338,18 +381,20 @@ static inline void then_softmax(Slot * s, Team * t) {
         for (int d = 0; d < QB; d++)
             for (int i = 0; i < 16; i++) o[d * 16 + i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(back[i], o[d * 16 + i]));
     }
-    s->mul = (Mul) { s->mul.out, r->chunk[c & 1] + CT * QB * HTP_TILE, s->mul.out + UG * CT * HTP_TILE, J, CT, G, QB + 1, QB + 1, r->unit };
+    s->mul = (Mul) { s->mul.out, r->chunk[c & 1] + CT * QB * HTP_TILE, s->mul.out + UG * CT * HTP_TILE, J, CT, G, QB + 1, QB + 1, r->unit, want, 1 };
     s->then = then_sum;
     slot_post(t, s);
 }
 static inline void then_sum(Slot * s, Team * t) {
     const QsaRun * r = s->h;
     (void) t;
-    const int c = s->k >> 8, h = s->k >> 4 & 15, ga = s->k & 15;
+    const int h = s->k >> 4 & 15, ga = s->k & 15;
     for (int g = 0; g < s->mul.G; g++) {
+        if (!(s->mul.on >> 16 * g & 0xffff)) continue;
+        uint8_t * seen = &r->w->seen[h][ga + g];
         const HVX_Vector * restrict x = (const HVX_Vector *) (s->mul.out + g * (QB + 1) * HTP_TILE);
         HVX_Vector * restrict o = (HVX_Vector *) (r->core + ((size_t) (ga + g) * QH + h) * QB * HTP_TILE);
-        if (c)
+        if (*seen)
             for (int i = 0; i < 16 * QB; i++) o[i] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(o[i], x[i]));
         else
             for (int i = 0; i < 16 * QB; i++) o[i] = x[i];
@@ -357,15 +402,17 @@ static inline void then_sum(Slot * s, Team * t) {
         HVX_Vector a = Q6_V_vzero(), *sum = &r->w->sum[h][ga + g];
         for (int i = 0; i < 16; i++) a = Q6_V_valign_VVR(x[16 * QB + i], a, 4);
         a = rows_sf(Q6_V_vror_VR(a, 64));
-        *sum = c ? ADDS(*sum, a) : a;
+        *sum = *seen ? ADDS(*sum, a) : a;
+        *seen = 1;
     }
 }
 // 合わせた列の j 番目のタイル (塊 8つ、32行) の番地。足りない所は 0 の行
 static inline void rows_of(const QsaRun * r, int v, int kv, int j, const uint8_t ** rows) {
     static const uint8_t none[QROW] __attribute__((aligned(128)));
-    for (int i = 0; i < 32; i++) {
-        const int b = j * 8 + i / 4, pos = b < r->w->n_cells ? r->w->cells[b] * 4 + i % 4 : r->P + r->T;
-        rows[i] = pos < r->P + r->T ? kv_at(r->st, v, kv, pos) : none;
+    for (int i = 0; i < 8; i++) {   // 塊の 4行は続いている (QSEG は 4 の倍数)
+        const int b = j * 8 + i, pos = b < r->w->n_cells ? r->w->cells[b] * 4 : r->P + r->T;
+        const uint8_t * a = pos < r->P + r->T ? kv_at(r->st, v, kv, pos) : 0;
+        for (int k = 0; k < 4; k++) rows[i * 4 + k] = pos + k < r->P + r->T ? a + k * QROW : none;
     }
 }
 static inline void rows_fetch(const uint8_t * const * rows) {   // 続いている行はまとめて頼む
@@ -381,11 +428,12 @@ static inline void mask_open(const QsaRun * r, int c, int g) {   // 32トーク�
         B4(1), B4(2), B4(4), B4(8), B4(16), B4(32), B4(64), B4(128)
 #undef B4
     };
-    const int all = (r->w->n_cells + 7) / 8, J = min_i(CT, all - c * CT), t0 = g * 32;
+    const int t0 = g * 32;
     uint8_t * to = r->mask[c & 1] + (size_t) g * CT * HTP_TILE;
-    for (int i = 0; i < 16; i++) {
-        const uint32_t * on = r->w->rt + (size_t) (t0 / 2 + i) * all + c * CT;
-        for (int j = 0; j < J; j++) ((HVX_Vector *) (to + j * HTP_TILE))[i] = Q6_V_vand_QR(Q6_Q_vand_VR(*(const HVX_Vector *) bit, on[j]), -1);
+    for (uint32_t x = r->w->want[c][g]; x; x &= x - 1) {
+        const int j = __builtin_ctz(x);
+        const uint32_t * on = r->w->rt + ((size_t) (c * CT + j) * QG + g) * 16;
+        for (int i = 0; i < 16; i++) ((HVX_Vector *) (to + j * HTP_TILE))[i] = Q6_V_vand_QR(Q6_Q_vand_VR(*(const HVX_Vector *) bit, on[i]), -1);
     }
     for (int i = 0; i < min_i(32, r->T - t0); i++) {   // まだ埋まっていない塊の、自分より後の位置は見ない
         const int pos = r->P + t0 + i, at = r->w->at_tail[(pos + 1) / 4 - r->P / 4] * 4;
@@ -494,28 +542,33 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
         meet(team, id);
         for (int i; (i = grab(team)) < G * QIH;) norm_tiles(iq + i * 4 * HTP_TILE, 4, w->wn[3], 1), turn_tiles(iq + i * 4 * HTP_TILE, w->turn[i / QIH]);
         meet(team, id);
-        uint8_t * score = iq + G * QIH * 4 * HTP_TILE;
-        const int step = min_i(G, (room - G * QIH * 4) / B);   // 長い会話では、点数が VTCM に載る組の数ずつ
-        for (int g = 0; g < G; g += step) {
-            const int k = min_i(step, G - g);
-            const Scores o = { score, B, g, P };
-            for (int b; (b = grab(team)) < B;) {
-                Slot * s = slot_take(team, id);
-                uint8_t * d = wgt + (s - team->slot[id]) * UNIT * HTP_TILE;
-                const float * ip = ip_at(r->st, b * 32);
-                if (b + team->n < B) fetch((const uint8_t *) ip_at(r->st, (b + team->n) * 32), 4 * QID * min_i(32, last - (b + team->n) * 32) & ~127);
-                ip_open(ip, min_i(32, last - b * 32), d);
-                s->mul = (Mul) { iq + g * QIH * 4 * HTP_TILE, d, d + 4 * HTP_TILE, 4, 4, k * QIH, 1, 1 };
-                s->then = then_score, s->h = (void *) &o, s->k = b;
-                slot_post(team, s);
-            }
-            meet(team, id);
-            for (int i; (i = grab(team)) < k * 16;) {
-                const int t = g * 32 + i * 2, n[2] = { (P + t + 1) / 4, (P + t + 2) / 4 };
-                if (t < T) pick(score + (size_t) (i / 16) * B * HTP_TILE, i % 16, B, n, w->sel + (size_t) t * w->stride, w->sel + (size_t) (t + 1) * w->stride);
-            }
-            meet(team, id);
+        uint8_t * copy = iq + G * QIH * 4 * HTP_TILE;   // スレッドごとの、2トークン分の点数の写し
+        const size_t row = (size_t) B * 128;
+        const int near = (int) (G * QIH * 4 + (team->n * row + G * 16 * row) / HTP_TILE + 1) <= room;   // 点数が VTCM に載るか
+        const Scores o = { near ? copy + team->n * row : w->score, B, P };
+        for (int b; (b = grab(team)) < B;) {
+            Slot * s = slot_take(team, id);
+            uint8_t * d = wgt + (s - team->slot[id]) * UNIT * HTP_TILE;
+            const float * ip = ip_at(r->st, b * 32);
+            if (b + team->n < B) fetch((const uint8_t *) ip_at(r->st, (b + team->n) * 32), 4 * QID * min_i(32, last - (b + team->n) * 32) & ~127);
+            ip_open(ip, min_i(32, last - b * 32), d);
+            s->mul = (Mul) { iq, d, d + 4 * HTP_TILE, 4, 4, G * QIH, 1, 1 };
+            s->then = then_score, s->h = (void *) &o, s->k = b;
+            slot_post(team, s);
         }
+        meet(team, id);
+        for (int i; (i = grab(team)) < (T + 1) / 2;) {
+            const HVX_Vector * s = (const HVX_Vector *) (o.score + i * row);
+            if (!near) {
+                if (i + team->n < (T + 1) / 2) fetch(o.score + (i + team->n) * row, (int) row);
+                HVX_Vector * c = (HVX_Vector *) (copy + id * row);
+                for (int j = 0; j < B; j++) c[j] = s[j];
+                s = c;
+            }
+            const int t = i * 2, n[2] = { (P + t + 1) / 4, (P + t + 2) / 4 };
+            pick(s, B, n, w->sel + (size_t) t * w->stride, w->sel + (size_t) (t + 1) * w->stride);
+        }
+        meet(team, id);
     }
     for (int t; (t = grab(team)) < T;) {   // 選別しないトークンは全部。どのトークンも、まだ埋まっていない塊を足す
         const int n = (P + t + 1) / 4, done = last > QTOP ? B : 0;
@@ -526,33 +579,61 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
         if ((P + t + 1) % 4) s[n / 32] |= 1u << n % 32;
     }
     meet(team, id);
-    if (id == 0) {   // 合わせた列
-        const int words = (P + T + 3) / 4 / 32 + 1;
-        int k = 0;
-        for (int j = 0; j < words && j < w->stride; j += 32) {
-            HVX_Vector v = Q6_V_vzero();
-            for (int t = 0; t < T; t++) v = Q6_V_vor_VV(v, *(HVX_Vector *) (w->sel + (size_t) t * w->stride + j));
-            uint32_t u[32] __attribute__((aligned(128)));
-            *(HVX_Vector *) u = v;
-            for (int i = 0; i < 32; i++)
-                for (uint32_t x = u[i]; x; x &= x - 1) w->cells[k++] = (j + i) * 32 + __builtin_ctz(x);
+    const int words = min_i((P + T + 3) / 4 / 32 + 1, w->stride);
+    for (int i; (i = grab(team)) < G * ((words + 31) / 32);) {   // 行と列を入れ替え、組の誰かが選んだ塊を求める
+        const int g = i % G, j = i / G * 32;
+        HVX_Vector a[32], any = Q6_V_vzero();
+        for (int t = 0; t < 32; t++)
+            a[t] = g * 32 + t < T ? *(HVX_Vector *) (w->sel + (size_t) (g * 32 + t) * w->stride + j) : Q6_V_vzero(), any = Q6_V_vor_VV(any, a[t]);
+        *(HVX_Vector *) (w->any + g * w->stride + j) = any;
+        transpose(a);
+        for (int k = 0; k < 32; k++) ((HVX_Vector *) w->by)[(size_t) (j + k) * QG + g] = a[k];
+    }
+    meet(team, id);
+    if (id == 0) {   // 合わせた列。選んだ組の組み合わせごとに、隣の組み合わせとは1組しか違わない順 (グレイコード) で並べる
+        int count[1 << QG] = { 0 }, k = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) {
+                w->n_cells = k, k = 0;
+                for (int i = 0, n = 0; i < 1 << QG; i++) {
+                    const int c = count[i ^ i >> 1];
+                    count[i ^ i >> 1] = n, n += c;
+                }
+                memset(w->want, 0, (size_t) ((w->n_cells + CHUNK / 4 - 1) / (CHUNK / 4)) * sizeof *w->want);
+            }
+            for (int j = 0; j < words; j++) {
+                uint32_t v[QG], all = 0;
+                for (int g = 0; g < G; g++) all |= v[g] = w->any[g * w->stride + j];
+                for (; all; all &= all - 1, k++) {
+                    const int b = __builtin_ctz(all), c = j * 32 + b;
+                    if (!pass) {
+                        int who = 0;
+                        for (int g = 0; g < G; g++) who |= (v[g] >> b & 1) << g;
+                        w->who[k] = who, count[who]++;
+                        continue;
+                    }
+                    const int at = count[w->who[k]]++;
+                    w->cells[at] = c;
+                    if (c >= P / 4) w->at_tail[c - P / 4] = at;
+                    for (int x = w->who[k]; x; x &= x - 1) w->want[at / (CHUNK / 4)][__builtin_ctz(x)] |= 1 << at % (CHUNK / 4) / 8;
+                }
+            }
         }
-        w->n_cells = k;
-        for (int i = k - 1; i >= 0 && w->cells[i] >= P / 4; i--) w->at_tail[w->cells[i] - P / 4] = i;
+        memset(w->seen, 0, sizeof w->seen);
     }
     meet(team, id);
     const int all = (w->n_cells + 7) / 8;
-    for (int p; (p = grab(team)) < G * 16;) {   // T が半端なら、足りない行は何も選ばない
-        const uint32_t *a = 2 * p < T ? w->sel + (size_t) 2 * p * w->stride : 0, *b = 2 * p + 1 < T ? a + w->stride : 0;
-        uint32_t * o = w->rt + (size_t) p * all;
-        for (int j = 0; j < all; j++) {
-            uint32_t x = 0, y = 0;
-            for (int i = 0; i < 8 && j * 8 + i < w->n_cells; i++) {
-                const int c = w->cells[j * 8 + i];
-                if (a) x |= (a[c / 32] >> c % 32 & 1) << i;
-                if (b) y |= (b[c / 32] >> c % 32 & 1) << i;
+    for (int i; (i = grab(team)) < all;) {
+        for (int g = 0; g < G; g += 2) {
+            HVX_Vector x = Q6_V_vzero(), y = x;
+            for (int k = 0; k < 8 && i * 8 + k < w->n_cells; k++) {
+                const int c = w->cells[i * 8 + k];
+                const HVX_Vector * v = (const HVX_Vector *) w->by + (size_t) (c / 32) * QG + g;
+                x = Q6_V_vor_VV(x, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[0], c % 32), Q6_V_vsplat_R(1)), k));
+                if (g + 1 < G) y = Q6_V_vor_VV(y, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[1], c % 32), Q6_V_vsplat_R(1)), k));
             }
-            o[j] = x * 0x0101 | y * 0x01010000;
+            const HVX_Vector h = Q6_Vh_vpacke_VwVw(y, x);
+            ((HVX_Vector *) w->rt)[(size_t) i * QG / 2 + g / 2] = Q6_V_vor_VV(h, Q6_Vh_vasl_VhR(h, 8));
         }
     }
     meet(team, id);
@@ -618,9 +699,12 @@ static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P
                         continue;
                     }
                     const int h = a + i / parts, ga = i % parts * UG;
+                    uint64_t on = 0;
+                    for (int g = 0; g < UG && ga + g < G; g++) on |= (uint64_t) w->want[c][ga + g] << 16 * g;
+                    if (!on) continue;
                     Slot * o = slot_take(team, id);
                     uint8_t * d = wgt + (o - team->slot[id]) * UNIT * HTP_TILE;
-                    o->mul = (Mul) { q + (size_t) ((h - kv * QHK) * G + ga) * QB * HTP_TILE, r.chunk[c & 1], d, QB, QB, min_i(UG, G - ga), J, CT };
+                    o->mul = (Mul) { q + (size_t) ((h - kv * QHK) * G + ga) * QB * HTP_TILE, r.chunk[c & 1], d, QB, QB, min_i(UG, G - ga), J, CT, 0, on };
                     o->then = then_softmax, o->h = (void *) &r, o->k = unit_key(c, h, ga);
                     slot_post(team, o);
                 }

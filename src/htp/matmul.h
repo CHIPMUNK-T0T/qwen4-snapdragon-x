@@ -163,15 +163,22 @@ static inline void sum_weights(uint8_t * p) {
         for (int i = 0; i < 16; i++) ((HVX_Vector *) (p + t * HTP_TILE))[i] = at;
     }
 }
+static inline void hmx_add(const uint8_t * act, const uint8_t * wgt, int n) {   // n: 32 まで
+    // 入力と重みの読み込みは、必ず同じパケットに入れる (2つで1つの行列積の命令になる)
+    asm volatile("{ activation.hf = mxmem(%0, %2):deep\n weight.hf = mxmem(%1, %2) }" ::"r"(act), "r"(wgt), "r"(n * HTP_TILE - 1) : "memory");
+}
 // 入力 [32 x 32n] と重み [32n x 32] の積を、出力のタイル1つに書く。どれも VTCM の中
 static inline void hmx_mul(const uint8_t * act, const uint8_t * wgt, int n, uint8_t * out) {
     Q6_mxclracc_hf();
-    for (int t = 0; t < n; t += HTP_DEEP) {
-        const int k = min_i(n - t, HTP_DEEP);
-        // 入力と重みの読み込みは、必ず同じパケットに入れる (2つで1つの行列積の命令になる)
-        asm volatile(
-            "{ activation.hf = mxmem(%0, %2):deep\n weight.hf = mxmem(%1, %2) }" ::"r"(act + t * HTP_TILE), "r"(wgt + t * HTP_TILE), "r"(k * HTP_TILE - 1)
-            : "memory");
+    for (int t = 0; t < n; t += HTP_DEEP) hmx_add(act + t * HTP_TILE, wgt + t * HTP_TILE, min_i(n - t, HTP_DEEP));
+    Q6_mxmem_AR_after_hf(out, 0);
+}
+static inline void hmx_mul_some(const uint8_t * act, const uint8_t * wgt, uint32_t on, uint8_t * out) {   // on の立っているタイルだけを足す
+    Q6_mxclracc_hf();
+    for (int t = 0; on >> t;) {
+        t += __builtin_ctz(on >> t);
+        const int n = __builtin_ctz(~(on >> t));
+        hmx_add(act + t * HTP_TILE, wgt + t * HTP_TILE, n), t += n;
     }
     Q6_mxmem_AR_after_hf(out, 0);
 }

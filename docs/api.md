@@ -16,7 +16,7 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision
 - 自分が生成した返答は、文章から作り直さず元の番号の列を使う(`Replies`)。切り方が変わると、保持した会話と合わなくなるため。
 - 試験: まとめて流すなら `tools/check.sh cpu` / `npu`。1 つずつなら `bash tools/api/serve.sh 8091 cpu --npu off` で起動し、`uv run --no-project --python cpython-3.12-windows-aarch64 --with openai python -X utf8 tools/api/test_api.py basic|http|exact|slots|share|mix|team|tools|agent|json|image|combo 8091`(`json` は `--with jsonschema`、`image` と `combo` は `--with pillow` も要る。`combo` は画像、ツール、JSON、同時動作の組み合わせ)。`exact` は、使い回した結果が最初から読み直した結果と同じかを見る(CPU だけのとき)。`record` は先読みの有無の比較用、`long` と `both` は NPU 用。二重起動と終了の試験は `tools/api/test_stop.py`(サーバーは自分で起動する)。止めるのは `bash tools/api/stop.sh cpu`(終わるまで待つ。待たずにビルドすると exe を書き換えられず、古い exe を試すことになる)。
 - 実測(GenieX の版の NPU): 2,253 トークンの後の続きの質問(29 トークン)は、0.36 秒で返答が終わった(最初は 10.0 秒)。
-- 約 25 万トークンの会話(`check.sh deep`): 続きの質問は、最初の文字まで 0.4〜0.5 秒、生成 24〜39 tok/s。1,301 トークンを足すと 7.6 秒。その会話を読んでいる最中に来た 3,124 トークンの質問は、待たずに CPU で 18 秒(2026-12-30)。
+- 約 25 万トークンの会話(`check.sh deep`): 続きの質問は、最初の文字まで 0.4〜0.5 秒、生成 15〜46 tok/s。1,301 トークンを足すと 5.5 秒。その会話を読んでいる最中に来た 3,124 トークンの質問は、待たずに CPU で 18 秒(2026-12-30)。
 - メモリ(NPU 使用、8bit の KV): 読み込み後の空きは約 27GB。会話は 1 トークン 13.4KB(256K で 1 本 3.3GB、4 本で 13.1GB)。NPU のために別に取る分は無い。25 万トークンの会話 1 本を、短い会話 3 本を続けながら読む間の最低は、物理メモリの空きが 21.2GB、確保できる量が 33.9GB だった(2026-12-29。GenieX の版は 7.4GB と 12.4GB)。
 - **空きメモリの管理**(`Conversations::make_room`): 要求が使う量を先に見積もり、`--keep-free`(既定 2,048 MB)を残せないときは、(1) モデルファイルのページを手放す、(2) 使っていない会話と出だしの写しを、長く使っていない順に捨てる、(3) 進行中の会話が終わるのを待つ、(4) 503 で断る、の順に進む。256MB 以下で済む要求は断らない。NPU のために別に取るメモリは無い。
   - N-gram 表は mmap なので、読んだ分だけページが溜まり、空きが減って見える(1 トークン約 16KB、最大 11.5GB)。`drop_file_pages` で 2.7GB を手放すのに 0.9〜1.4 秒かかり、その間は生成も止まる。
