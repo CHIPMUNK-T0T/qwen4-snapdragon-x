@@ -132,7 +132,7 @@ static void layer(Layer * l, int reps, uint8_t * vtcm, int id) {
         if (k && id == 0) memcpy(l->kv.ring, k->ring, QRING * 4 * QID);   // KV と検索キーは、毎回同じ所に同じ値を書くので戻さない
         meet(&l->team, id);
         const uint64_t t = HAP_perf_get_time_us(), q = HAP_perf_get_pcycles();
-        if (f) moe_net(&f->m, l->x, f->T, f->e0, f->e1, l->y, vtcm, &moe_work, &tab.silu, &l->team, id);
+        if (f) moe_net(&f->m, l->x, f->T, f->e0, f->e1, l->y, vtcm, &moe_work, &tab.gate, &l->team, id);
         else if (k) qsa_net(&k->m, l->x, k->rot, k->P, k->T, &l->kv, k->h0, k->h1, k->s0, k->s1, l->y, &qsa, vtcm, &tab, &l->team, id);
         else if (h) hc_net(&h->m, l->state[c], h->T, l->prev, l->hist[c], h->c0, h->c1, l->y, vtcm, &tab, &l->team, id);
         else delta_net(&d->m, l->x, d->T, l->state[c], l->hist[c], d->h0, d->h1, d->s0, d->s1, l->y, &delta_gate, vtcm, &tab, &l->team, id);

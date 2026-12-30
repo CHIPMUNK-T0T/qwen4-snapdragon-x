@@ -97,7 +97,7 @@ static void pass_run(Pass * p, uint8_t * vtcm, Team * team, int id) {
         for (int e = 0; e < N_EXPERT; e++) moe.expert[e] = w + (size_t) e * LAY_EXPERT;
         moe.shared = (Expert) { w + LAY_SHARED, w + LAY_SHARED + LAY_SHARED_PART, w + LAY_SHARED + 2 * LAY_SHARED_PART, D, FF, 1 };
         moe.router = (const uint16_t *) (w + LAY_ROUTER), moe.shared_gate = (const float *) (w + LAY_SHARED_GATE);
-        moe_net(&moe, p->x, T, 0, N_EXPERT, p->y, vtcm, p->moe, &tab.silu, team, id);
+        moe_net(&moe, p->x, T, 0, N_EXPERT, p->y, vtcm, p->moe, &tab.gate, team, id);
         PASS_TIME(3)
     }
     for (int t; (t = grab(team)) < T * HS;) hc_add(p->res + (size_t) t * D, p->y + (size_t) (t / HS) * D, p->inj[t]);

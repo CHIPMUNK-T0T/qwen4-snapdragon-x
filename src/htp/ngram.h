@@ -95,7 +95,7 @@ static inline void ngram_net(const Ngram * m, const hf * e, hf * res, int P, int
                 rows_pair(vt, 2 * i, &v[0], &v[1]);
                 HVX_VectorPair a = mulw(c[i], h[i]);
                 for (int k = 1; k < 4; k++) a = addw(a, mulw(c[k * N / 64 + i], h[k * 3 * N / 64 + i]));
-                const HVX_Vector b = Q6_Vhf_equals_Vqf16(silu_qf16(Q6_Vhf_equals_Wqf32(a), &tab->silu));
+                const HVX_Vector b = Q6_Vhf_equals_Vqf16(silu_qf16(Q6_Vhf_equals_Wqf32(a), &tab->gate));
                 r[i] = Q6_Vhf_equals_Wqf32(addw(addw(mulw(r[i], one), mulw(v[j], g)), mulw(b, one)));
             }
         }

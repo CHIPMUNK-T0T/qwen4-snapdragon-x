@@ -129,7 +129,7 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
     result(&k, e4 < 0.05f && e8 < 0.15f && eb < 0.002f, line);
 
     // silu: -40〜40
-    const SiluTable silu = silu_table();
+    const SiluTable silu = gate_table();
     float se = 0, sx = 0;
     for (int i = 0; i < 200; i++) {
         hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
@@ -225,16 +225,18 @@ static int check_delta(const uint8_t * file, size_t size, uint8_t * vtcm, char *
     Q6_bias_mxmem2_A(vtcm);
     to_hf(f.x, x, D * f.T);
     const DeltaTable tab = delta_table();
-    float be = 0;   // sigmoid: -20〜20
+    float be = 0, bg = 0;   // sigmoid: -20〜20
     for (int i = 0; i < 100; i++) {
         hf a[64] __attribute__((aligned(128))), b[64] __attribute__((aligned(128)));
         for (int j = 0; j < 64; j++) a[j] = (float) (i * 64 + j) / 160.0f - 20.0f;
         *(HVX_Vector *) b = sigmoid_hf(*(HVX_Vector *) a, &tab.sig);
         for (int j = 0; j < 64; j++) be = fmaxf(be, fabsf((float) b[j] - 1 / (1 + expf(-(float) a[j]))));
+        *(HVX_Vector *) b = gate_hf(*(HVX_Vector *) a, &tab.gate);
+        for (int j = 0; j < 64; j++) bg = fmaxf(bg, fabsf((float) b[j] - 1 / (1 + expf(-(float) a[j]))));
     }
     char line[200];
-    snprintf(line, sizeof line, "sigmoid: at most %.6f off", be);
-    result(&k, be < 0.001f, line);
+    snprintf(line, sizeof line, "sigmoid: at most %.6f off, in integers %.6f", be, bg);
+    result(&k, be < 0.001f && bg < 0.001f, line);
     memset(&team, 0, sizeof team);
     team.n = 1;
     delta_net(&f.m, x, f.T, state, past, f.h0, f.h1, f.s0, f.s1, y, &gate, vtcm + HTP_TILE, &tab, &team, 0);

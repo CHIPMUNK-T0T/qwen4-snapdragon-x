@@ -3,28 +3,18 @@
 #pragma once
 #include "team.h"
 
-// h(a) = a * sigmoid(-a) の近似。a を 0.5 ごとに区切り、番号 i = round(2a) と残り t = 2a - i から、c0 + t * (c1 + t * c2)
-static const uint16_t silu_coef[3][32] = {
-    { 0x0000, 0x320a, 0x344e, 0x3461, 0x33a1, 0x3212, 0x308e, 0x2e91, 0x2c9b, 0x2a54, 0x2849, 0x25bb, 0x2399, 0x20ff, 0x1e88, 0x1c3f, 0x197f, 0x1715, 0x148c,
-        0x11d3, 0x0f70, 0x0cbd, 0x0a05, 0x07a2, 0x04d5, 0x030e, 0x01ed, 0x0137, 0x00c3, 0x007b, 0x004d, 0x0030 },
-    { 0x3400, 0x3030, 0x28c8, 0xa507, 0xa9bb, 0xaa53, 0xa9a0, 0xa880, 0xa6c1, 0xa4de, 0xa2d2, 0xa0af, 0x9e57, 0x9c3e, 0x999f, 0x9765, 0x94d5, 0x9249, 0x9011,
-        0x8d3e, 0x8abc, 0x8850, 0x8582, 0x8382, 0x823b, 0x816a, 0x80e5, 0x8091, 0x805b, 0x8039, 0x8024, 0x8017 },
-    { 0xabf8, 0xab0a, 0xa8d6, 0xa505, 0x9e82, 0x140e, 0x1c19, 0x1cb3, 0x1c31, 0x1aae, 0x18ff, 0x172e, 0x1506, 0x12e4, 0x10a9, 0x0e3b, 0x0c20, 0x096d, 0x0718,
-        0x049c, 0x02fc, 0x01ec, 0x013c, 0x00ca, 0x0081, 0x0052, 0x0034, 0x0021, 0x0015, 0x000d, 0x0008, 0x0005 },
-};
 typedef struct {
     HVX_Vector c[3];
 } SiluTable;
-static inline SiluTable curve_table(const uint16_t c[3][32], uint16_t flip) {   // 表引きの命令は、番号の位置の 32bit の下半分を読む
+static inline SiluTable curve_table(const uint16_t c[3][32]) {   // 表引きの命令は、番号の位置の 32bit の下半分を読む
     SiluTable s;
     for (int j = 0; j < 3; j++) {
         uint32_t w[32] __attribute__((aligned(128)));
-        for (int i = 0; i < 32; i++) w[i] = c[j][i] ^ flip;
+        for (int i = 0; i < 32; i++) w[i] = c[j][i];
         s.c[j] = *(HVX_Vector *) w;
     }
     return s;
 }
-static inline SiluTable silu_table(void) { return curve_table(silu_coef, 0x8000); }   // 引き算を減らすため、符号を反対にして持つ
 static inline HVX_Vector lut32_hf(HVX_Vector i, HVX_Vector table) {   // i は 16bit ごとに 0〜31
     return Q6_V_lo_W(Q6_Wh_vlut16or_WhVbVhR(Q6_Wh_vlut16_VbVhR(i, table, 0), i, table, 1));
 }
@@ -36,9 +26,34 @@ static inline HVX_Vector curve_qf16(HVX_Vector a, const SiluTable * s) {
     const HVX_Vector h1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(t, lut32_hf(i, s->c[2])), lut32_hf(i, s->c[1]));
     return Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(h1, t), lut32_hf(i, s->c[0]));
 }
-// silu(x) = max(x, 0) - h(|x|)。qf16 で返す
-static inline HVX_Vector silu_qf16(HVX_Vector x, const SiluTable * s) {
-    return Q6_Vqf16_vadd_Vqf16Vhf(curve_qf16(Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff)), s), Q6_Vhf_vmax_VhfVhf(x, Q6_V_vzero()));
+// gate_hf の係数。|x| を 0.5 ごとに区切り、番号 i = round(2|x|) と残り t (-1〜1) から、sigmoid(|x|) - 0.5 = c0 + t * (c1 + t * c2)。係数は 32768 倍
+static const int16_t gate_coef[3][16] = {
+    { 0, 4013, 7571, 10406, 12478, 13898, 14830, 15423, 15795, 16024, 16165, 16251, 16303, 16335, 16354, 16366 },
+    { 2054, 1919, 1608, 1223, 863, 577, 372, 235, 146, 90, 55, 33, 20, 12, 8, 5 },
+    { -16, -59, -93, -97, -82, -61, -42, -27, -17, -11, -7, -4, -3, -2, -1, -1 },
+};
+static inline SiluTable gate_table(void) {
+    uint16_t c[3][32] = { 0 };
+    for (int j = 0; j < 3; j++) memcpy(c[j], gate_coef[j], sizeof gate_coef[j]);
+    return curve_table(c);
+}
+// sigmoid(x) を 16bit の整数で求め、fp16 で返す (誤差は最大 0.0005。|x| は 7.74 で打ち切る)。小数の足し算、型の変換、表引きは同じ演算器を使い、
+// 1サイクルに1つしか出せない。整数の計算は別の演算器なので、sigmoid_hf の約4分の1の数で済む
+static inline HVX_Vector gate_hf(HVX_Vector x, const SiluTable * s) {
+    const HVX_Vector a = Q6_Vh_vmin_VhVh(Q6_V_vand_VV(x, Q6_Vh_vsplat_R(0x7fff)), Q6_Vh_vsplat_R(0x47bd));   // fp16 のまま比べる
+    const HVX_Vector q = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(a, Q6_Vh_vsplat_R(12 << 10)));   // 指数に 12 を足して 4096 倍
+    const HVX_Vector i = Q6_Vh_vmpy_VhRh_s1_rnd_sat(q, 16 << 16 | 16), t = Q6_Vh_vmpyi_VhRb(q, 0x20202020);
+#define PICK(j) Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(i, s->c[j], 0))
+    HVX_Vector h = Q6_Vh_vadd_VhVh(PICK(1), Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, PICK(2)));
+    h = Q6_Vh_vadd_VhVh(PICK(0), Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, h));
+#undef PICK
+    const HVX_Vector half = Q6_Vh_vsplat_R(16384);
+    h = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), x), Q6_Vh_vsub_VhVh(half, h), Q6_Vh_vadd_VhVh(half, h));
+    return Q6_Vh_vsub_VhVh(Q6_Vhf_equals_Vh(h), Q6_Vh_vsplat_R(15 << 10));   // 1/32768 倍。h は 16 以上なので、指数は足りる
+}
+static inline HVX_Vector silu_qf16(HVX_Vector x, const SiluTable * s) {   // x * sigmoid(x) を qf16 で。x < -7.74 は 0 とする (本当の値は -0.0034〜0)
+    const HVX_Vector a = Q6_V_vand_QnV(Q6_Q_vcmp_gt_VhfVhf(Q6_Vh_vsplat_R(0xc7bd), x), x);
+    return Q6_Vqf16_vmpy_VhfVhf(a, gate_hf(a, s));
 }
 static inline void glu_tiles(uint8_t * g, const uint8_t * u, int n, const SiluTable * s) {   // g = silu(g) * u
     for (int i = 0; i < n * HTP_TILE; i += 128)

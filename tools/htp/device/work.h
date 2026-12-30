@@ -16,7 +16,7 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
         hmx_unit_scale(unit);
         Q6_bias_mxmem2_A(unit);
     }
-    const SiluTable silu = silu_table();
+    const SiluTable silu = gate_table();
     int16_t at_row[128];
     hf w[128];
     for (int i = 0; i < 128; i++) at_row[i] = (int16_t) i, w[i] = 0.125f;

@@ -89,17 +89,21 @@ static inline void hc_pair(hf * res, const hf * y, const hf * inj, int two, cons
         }
     }
 }
-static inline void then_mix(Slot * s, Team * t) {   // 64列分の x。s->mul.out は [組][残差][2]
+// 64列分の x。s->mul.out は [組][残差][2]。内側の2つの繰り返しを展開し、互いに待たない計算を同じ命令の組に詰める
+static inline void then_mix(Slot * s, Team * t) {
     const HcRun * r = s->h;
+    const SiluTable tab = r->tab->gate;   // 手元に写すと、繰り返しのたびに読み直さない
     (void) t;
     for (int g = 0; g < r->G; g++) {
         const HVX_Vector *gate = (const HVX_Vector *) (s->mul.out + g * 2 * HS * HTP_TILE),
                          *n = (const HVX_Vector *) (r->act + (size_t) (g * HN + 2 * s->k) * HTP_TILE);
         for (int i = 0; i < 16 && g * 32 + 2 * i < r->T; i++) {
             HVX_Vector x[2];
+#pragma clang loop unroll(full)
             for (int c = 0; c < 2; c++) {
-                HVX_VectorPair a = mulw(n[c * 16 + i], sigmoid_hf(gate[c * 16 + i], &r->tab->sig));
-                for (int j = 1; j < HS; j++) a = addw(a, mulw(n[(j * KD + c) * 16 + i], sigmoid_hf(gate[(j * 2 + c) * 16 + i], &r->tab->sig)));
+                HVX_VectorPair a = mulw(n[c * 16 + i], gate_hf(gate[c * 16 + i], &tab));
+#pragma clang loop unroll(full)
+                for (int j = 1; j < HS; j++) a = addw(a, mulw(n[(j * KD + c) * 16 + i], gate_hf(gate[(j * 2 + c) * 16 + i], &tab)));
                 x[c] = Q6_Vhf_equals_Wqf32(a);
             }
             const HVX_VectorPair p = Q6_W_vdeal_VVR(x[1], x[0], -2);
@@ -155,12 +159,12 @@ static inline void hc_net(
             v[k] = Q6_Vhf_equals_Wqf32(a);
         }
         if (j < HR) {
-            for (int k = 0; k < 16; k++) ((HVX_Vector *) (lo + (g * HR + j) * HTP_TILE))[k] = Q6_Vhf_equals_Vqf16(silu_qf16(v[k], &tab->silu));
+            for (int k = 0; k < 16; k++) ((HVX_Vector *) (lo + (g * HR + j) * HTP_TILE))[k] = Q6_Vhf_equals_Vqf16(silu_qf16(v[k], &tab->gate));
             continue;
         }
         for (int k = 0; k < 16 && g * 32 + 2 * k < T; k++) {
             hf e[64] __attribute__((aligned(128)));
-            const HVX_Vector a = sigmoid_hf(v[k], &tab->sig);
+            const HVX_Vector a = sigmoid_hf(v[k], &tab->sig);   // 小さい強さの相対誤差を保つため、整数では求めない
             *(HVX_Vector *) e = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, a));
             for (int s = 0; s < 2 * HS; s++)
                 if (g * 32 + 2 * k + s % 2 < T) inj[(g * 32 + 2 * k + s % 2) * HS + s / 2] = e[s];

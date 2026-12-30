@@ -22,10 +22,10 @@ typedef struct {
     float beta[DELTA_T / 32][GV][32], dm[DELTA_T / 32][GV][32];   // [32トークンの組][ヘッド][トークン]。dm = 減衰 - 1
 } DeltaGate;
 typedef struct {
-    SiluTable silu, sig, soft;
+    SiluTable sig, soft, gate;
 } DeltaTable;
 
-// sigmoid(-a) の近似。区切り方は silu_coef と同じ
+// sigmoid(-a) の近似。a を 0.5 ごとに区切り、番号 i = round(2a) と残り t = 2a - i から、c0 + t * (c1 + t * c2)
 static const uint16_t sigmoid_coef[3][32] = {
     { 0x3800, 0x360a, 0x344e, 0x31d6, 0x2fa1, 0x2cdb, 0x2a12, 0x2781, 0x249b, 0x21a0, 0x1edb, 0x1c2b, 0x1911, 0x1626, 0x1377, 0x1087, 0x0d7f, 0x0aab, 0x080b,
         0x04e8, 0x02fa, 0x01ce, 0x0118, 0x00aa, 0x0067, 0x003f, 0x0026, 0x0017, 0x000e, 0x0008, 0x0005, 0x0003 },
@@ -43,7 +43,7 @@ static const uint16_t softplus_coef[3][32] = {
     { 0x27f5, 0x277d, 0x2643, 0x24bf, 0x22af, 0x2076, 0x1dc0, 0x1b3f, 0x187f, 0x1589, 0x12c6, 0x1021, 0x0d06, 0x0a1c, 0x076b, 0x0481, 0x02bb, 0x01a8, 0x0101,
         0x009c, 0x005f, 0x0039, 0x0023, 0x0015, 0x000d, 0x0008, 0x0005, 0x0003, 0x0002, 0x0001, 0x0001, 0x0000 },
 };
-static inline DeltaTable delta_table(void) { return (DeltaTable) { silu_table(), curve_table(sigmoid_coef, 0), curve_table(softplus_coef, 0) }; }
+static inline DeltaTable delta_table(void) { return (DeltaTable) { curve_table(sigmoid_coef), curve_table(softplus_coef), gate_table() }; }
 // ---- 合計と型の変換 ----
 #define SF(q) Q6_Vsf_equals_Vqf32(q)
 #define ADDQ(a, b) Q6_Vqf32_vadd_Vqf32Vqf32(a, b)
@@ -287,7 +287,7 @@ static inline void delta_block(uint8_t * S, const DeltaKeys * g, const hf * val,
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const HVX_Vector a = Q6_Vqf32_vmpy_VsfVsf(MULS(o[2 * i], c), Q6_V_lo_W(gn[i])), b = Q6_Vqf32_vmpy_VsfVsf(MULS(o[2 * i + 1], c), Q6_V_hi_W(gn[i]));
-            y0[i] = mul_hf(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)), sigmoid_hf(LOAD(z + t * GD + i * 64), sig));
+            y0[i] = mul_hf(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)), gate_hf(LOAD(z + t * GD + i * 64), sig));
         }
         STORE(y + t * GD) = y0[0], STORE(y + t * GD + 64) = y0[1];
     }
@@ -379,7 +379,7 @@ static inline void delta_heads(const DeltaRun * r, int h, uint8_t * tiles, Team 
         copy_rows(past, GC, raw, GD);
         tiles_to_rows(tiles + c * part, G, T, raw + 3 * GD);
         copy_rows(raw + T * GD, GD, past, GC);
-        delta_conv(raw, r->m->conv + from[c], T, x, &r->tab->silu);
+        delta_conv(raw, r->m->conv + from[c], T, x, &r->tab->gate);
         if (c < 2) {
             delta_unit(x, T);
             if (c == 0) continue;
@@ -391,7 +391,7 @@ static inline void delta_heads(const DeltaRun * r, int h, uint8_t * tiles, Team 
         state_in(s, S);
         for (int i = 0; i < G; i++) {
             const int at = i * 32 * GD;
-            delta_block(S, keys + i, x + at, z + at, r->gate->beta[i][v], r->gate->dm[i][v], r->m->gnorm, min_i(32, T - i * 32), raw + at, block, &r->tab->sig,
+            delta_block(S, keys + i, x + at, z + at, r->gate->beta[i][v], r->gate->dm[i][v], r->m->gnorm, min_i(32, T - i * 32), raw + at, block, &r->tab->gate,
                 team, id);
         }
         state_out(S, s);

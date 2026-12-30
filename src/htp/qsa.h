@@ -723,7 +723,7 @@ static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P
             for (int j = 0; j < 16; j++) {
                 const HVX_Vector ra = splat_sf(s[2 * j] > 0 ? 1 / s[2 * j] : 0), rb = splat_sf(s[2 * j + 1] > 0 ? 1 / s[2 * j + 1] : 0);
                 for (int d = 0; d < QB; d++) {
-                    const HVX_VectorPair p = mulw(o[d * 16 + j], sigmoid_hf(z[d * 16 + j], &tab->sig));
+                    const HVX_VectorPair p = mulw(o[d * 16 + j], gate_hf(z[d * 16 + j], &tab->gate));
                     o[d * 16 + j] =
                         Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vmpy_VsfVsf(SF(Q6_V_hi_W(p)), rb), Q6_Vqf32_vmpy_VsfVsf(SF(Q6_V_lo_W(p)), ra)));
                 }
