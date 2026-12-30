@@ -111,12 +111,14 @@ std::string Conversations::run(Job & j) {
 // ---- メモリ ----
 // この要求が終わるまでに、会話が届く長さ
 static int64_t goal(const Job & j) { return (int64_t) j.tok.size() + std::min(j.max_new, GEN_ROOM); }
-int64_t Conversations::held(const Slot & s) const { return s.st ? s.st->pos * token_bytes() + (int64_t) (s.marks.size() + 1) * FIXED : 0; }
+// 会話がメモリを使っている長さ。NPU と共有するメモリは取った時点で空きが減り、普通のメモリは書いた分だけ減る
+int Conversations::filled(const State & st) const { return npu_ ? std::max(st.pos, st.have) : st.pos; }
+int64_t Conversations::held(const Slot & s) const { return s.st ? filled(*s.st) * token_bytes() + (int64_t) (s.marks.size() + 1) * FIXED : 0; }
 // 進行中の要求が、これから使う分
 int64_t Conversations::promised() const {
     int64_t n = 0;
     for (const Slot & s : slots_)
-        if (s.by) n += std::max<int64_t>(0, goal(*s.by) - s.by->read) * token_bytes();
+        if (s.by) n += std::max<int64_t>(0, goal(*s.by) - (npu_ ? s.have.load() : (int64_t) s.by->read)) * token_bytes();
     return n;
 }
 // need バイトを使えるようにする。足りなければ、使っていない会話と出だしの写しを、長く使っていない順に捨てる (keep は残す)。
@@ -215,14 +217,19 @@ Conversations::Slot & Conversations::choose(const Job & j, int & from, Hold & cp
                 best = nullptr;
             }
             Slot & s = best ? *best : oldest();
-            const int64_t need = (goal(j) - from) * token_bytes() + (best ? FIXED : 2 * FIXED - held(s)) + (j.images.empty() || vision_ ? 0 : VISION);
+            const int64_t need = std::max<int64_t>(0, goal(j) - (best ? std::max(from, npu_ ? best->st->have : 0) : 0)) * token_bytes()
+                + (best ? FIXED : 2 * FIXED - held(s)) + (j.images.empty() || vision_ ? 0 : VISION);
             if (make_room(need, INT64_MAX, &s) || need <= SMALL) {
                 try {   // 読み始めてから足りなくならないように、この要求が届く長さまで先に取る
                     if (best) rewind(s, from);
                     else from = begin(s, j);
-                    s.st->room((int) std::min<int64_t>(goal(j), o_.ctx));
-                } catch (const std::bad_alloc &) { throw NoMemory("not enough memory for this conversation"); }
-                s.by = &j;
+                    s.by = &j;
+                    take_room(s, (int) std::min<int64_t>(goal(j), o_.ctx), cpu);
+                } catch (const std::bad_alloc &) {
+                    cpu.take();
+                    s.by = nullptr;
+                    throw NoMemory("not enough memory for this conversation");
+                }
                 return s;
             }
             if (std::none_of(slots_.begin(), slots_.end(), [](const Slot & x) { return x.by; })) {
@@ -239,6 +246,19 @@ Conversations::Slot & Conversations::choose(const Job & j, int & from, Hold & cp
         Sleep(20);
         cpu.take();
     }
+}
+// 会話 (s.by は設定済み) の書ける長さを n まで伸ばす。NPU と共有するメモリは KV_SEG トークンごとに約 36 ms かかる (25万トークンで約 2 秒) ので、
+// 長いときは CPU の番を手放し、他の会話の生成を止めない。触るのは自分の KV だけ
+void Conversations::take_room(Slot & s, int n, Hold & cpu) {
+    State & st = *s.st;
+    s.have = st.have;
+    const bool away = npu_ && n - st.have > 2 * KV_SEG;
+    if (away) cpu.give();
+    while (st.have < n && !s.by->cancel) {
+        st.room(std::min(n, st.have + KV_SEG));
+        s.have = st.have;
+    }
+    if (away) cpu.take();
 }
 // 新しい会話に使う場所: 空きか、一番長く使っていないもの。worker は会話と同じ数なので、使用中でないものが必ずある
 Conversations::Slot & Conversations::oldest() {

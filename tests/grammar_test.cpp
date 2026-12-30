@@ -512,6 +512,13 @@ int main(int argc, char ** argv) try {
         Call c;
         check("a $ref into an array", feed(m, t.encode(x)) && m.allow(CALL_END) && read_call(x, refs, c) && c.args.dump() == "{\"b\": \"12345\"}");
     }
+    {   // tool_choice で書き出しを決めるときは、名前を番号にしてから文法で確かめる。壊れた UTF-8 の名前でも食い違わないか
+        const std::vector<Json> tools{ Json::parse(
+            "{\"type\":\"function\",\"function\":{\"name\":\"f\xFF\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{}}}}") };
+        Matcher m(Grammar::make(false, nullptr, tools, true), vocab);
+        m.advance(CALL);
+        check("a function name with broken UTF-8", feed(m, t.encode("\n<function=f\xFF>\n")));
+    }
     {   // 会話の流れ: 呼び出しと JSON の順、strict でないツール
         const Json s = Json::parse(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})");
         const std::vector<Json> loose{ tool("{\"type\":\"object\"}", false) },

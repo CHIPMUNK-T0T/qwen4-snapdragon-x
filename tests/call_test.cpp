@@ -172,6 +172,21 @@ int main(int argc, char ** argv) {
         add(u.rest());
         check("\"" + o + "\"" == Json::quote(s), "a broken character spoils its neighbours", s);
     }
+    // 履歴の返答の照合: 数の書き方は区別しないが、double では同じ値になる大きな整数は区別する
+    {
+        Replies replies;
+        auto reply = [](const char * args) {
+            Reply r;
+            r.calls.push_back({ "get", Json::parse(args), "" });
+            return r;
+        };
+        std::vector<int> body;
+        replies.add(reply(R"({"id": 9007199254740993})"), { 1 });
+        replies.add(reply(R"({"id": 9007199254740992})"), { 2 });
+        replies.add(reply(R"({"id": 1})"), { 3 });
+        check(replies.get(reply(R"({"id": 9007199254740993})"), body) && body == std::vector<int>{ 1 }, "large integers are told apart");
+        check(replies.get(reply(R"({"id": 1.0})"), body) && body == std::vector<int>{ 3 }, "1.0 and 1 are the same");
+    }
     // 理由の中身
     struct {
         const char *s, *code, *name, *key;

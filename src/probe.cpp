@@ -261,14 +261,15 @@ static int npu_repeat(Session & s) {
 
 // ---- 速度と電力 ----
 static int both(Session & s) {
+    constexpr int SKIP = 512, HEAD = 256;   // 生成のほうの入力は、SKIP 番目からの HEAD トークン
+    if (s.tok.size() < SKIP + HEAD) throw std::runtime_error("--both needs at least 768 tokens");
     Model & m = s.m;
     const int n = std::min((int) s.tok.size() - 1, 2048), count = s.o.both;
     Meter mt;
     mt.idle("idle", 4000);
     auto generate = [&](std::vector<int> & out) {
-        constexpr int HEAD = 256;
         State st(HEAD + count + 16, s.o.kv);
-        const float * v = m.prefill(st, s.tok.data() + 512, HEAD, 128);
+        const float * v = m.prefill(st, s.tok.data() + SKIP, HEAD, 128);
         const auto t = Clock::now();
         for (int i = 0; i < count; i++) {
             out.push_back((int) (std::max_element(v, v + N_VOCAB) - v));

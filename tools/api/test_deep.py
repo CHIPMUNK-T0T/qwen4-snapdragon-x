@@ -84,6 +84,7 @@ for k in range(3):
     v = [x for x in talks if x[1] == k]
     if v: print(f'  {CHAT[k][:24]}: {statistics.median(x[3] for x in v):.1f} tok/s (min {min(x[3] for x in v):.1f}, max {max(x[3] for x in v):.1f}, alone {base[k][2]:.1f}), first text {statistics.median(x[2] for x in v):.2f} s (max {max(x[2] for x in v):.2f})')
 check('chats ran until the end', not gap or (ended and talks and (mid or len(talks) < 4)), len(talks))
+if talks: check('chats do not stall', max(x[2] for x in talks) < 1, f'first text within {max(x[2] for x in talks):.2f} s')   # 長い会話の KV を取る間 (25万トークンで約 2 秒) も止まらないこと
 check('chats equal the ones alone', all(x[4] for x in talks), f'{sum(x[4] for x in talks)}/{len(talks)}')
 if mid: a = mid[0]; check('a longer question does not wait for the long one', '白い帆船' in a[0] and a[1] < 120, f'{a[3] and a[3]["prompt_tokens"]} tokens, first {a[1]:.1f} s, {a[0]!r}')
 deep('倉庫Aと倉庫Bの在庫の合計は何箱ですか?', 200, ['402'], 'adding two distant numbers')

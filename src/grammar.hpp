@@ -40,7 +40,7 @@ public:
                 for (size_t i = 0; i < tools.size(); i++) {
                     const Json & f = *tools[i].find("function");
                     where = "tools[" + std::to_string(i) + "]";
-                    names.emplace_back("\n<function=" + f.find("name")->s + ">\n", strict(tools[i]) ? g->arguments(f.find("parameters")) : loose);
+                    names.emplace_back("\n<function=" + utf8_clean(f.find("name")->s) + ">\n", strict(tools[i]) ? g->arguments(f.find("parameters")) : loose);
                 }
                 where = "tools";
                 g->call = g->lits(names);

@@ -48,11 +48,7 @@ public:
     // 普通の文章。制御トークンと同じ文字列があっても、普通の文字として扱う
     void encode(std::string_view s, std::vector<int> & out) const {
         std::string clean;
-        // 壊れた UTF-8 は U+FFFD に置き換える
-        if (!utf8_valid(s)) {
-            for (size_t p = 0; p < s.size();) utf8_put(utf8_next(s, p), clean);
-            s = clean;
-        }
+        if (!utf8_valid(s)) s = clean = utf8_clean(s);
         for (size_t p = 0; p < s.size();) {
             const size_t e = word_end(s, p);
             bpe(s.substr(p, e - p), out);

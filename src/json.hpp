@@ -68,13 +68,16 @@ struct Json {
         }
         return v;
     }
-    // Python の json.dumps(ensure_ascii=False) と同じ文字列。loose: 比べるための形 (名前の順をそろえ、1.0 と 1 を区別しない)
+    // Python の json.dumps(ensure_ascii=False) と同じ文字列。loose: 比べるための形 (名前の順をそろえ、1.0 と 1 を区別しない。double で表せない大きな整数は、元の桁のまま比べる)
     std::string dump(bool loose = false) const {
         switch (kind) {
         case NUL: return "null";
         case BOOL: return b ? "true" : "false";
         case STR: return quote(s);
-        case NUM: return loose ? real(n) : s.find_first_of(".eE") != std::string::npos ? real(n) : s == "-0" ? "0" : s;
+        case NUM: {
+            const bool whole = s.find_first_of(".eE") == std::string::npos, exact = std::abs(n) < 0x1p53;   // exact: double でも、隣の整数と区別できる
+            return !whole || (loose && exact) ? real(n) : s == "-0" ? "0" : s;
+        }
         case ARR: {
             std::string r = "[";
             for (const Json & x : a) r += (r.size() > 1 ? ", " : "") + x.dump(loose);

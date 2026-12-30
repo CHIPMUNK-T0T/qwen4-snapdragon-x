@@ -2,6 +2,7 @@
 #include "cli.hpp"
 #include <windows.h>
 #include <shellapi.h>
+#include <algorithm>
 #include <charconv>
 #include <map>
 #include <stdexcept>
@@ -60,7 +61,7 @@ Options parse_options(int argc, char ** argv) {
         { "--chat", Int{ &o.chat, 0, 1 } },
         { "--serve", Int{ &o.port, 1, 65535 } },
         { "--image", Text{ &images } },
-        { "--image-max", Int{ &o.image_max, 64, 16384 } },
+        { "--image-max", Int{ &o.image_max, IMAGE_MIN * 4, IMAGE_LIMIT } },
         { "--keep-free", Int{ &o.keep_free, 0, 1 << 16 } },
         { "--mmproj", &o.mmproj },
         { "-n", Int{ &o.max_new, 0, CTX } },
@@ -118,6 +119,8 @@ Options parse_options(int argc, char ** argv) {
     if (!tokens && !o.have_ask && !o.chat && !o.port) throw std::runtime_error("give -p, -f, --chat 1, --serve 8080 or a token file");
     if (!o.ctx) o.ctx = o.port ? 262144 : 16384;
     if (o.port && (tokens || o.have_ask || o.chat)) throw std::runtime_error("--serve takes no -p, -f, --chat or token file");
+    if (tokens && (o.have_ask || o.chat)) throw std::runtime_error("a token file takes no -p, -f or --chat");
+    if (!o.batch && (o.chat || o.check)) throw std::runtime_error("-b 0 cannot be used with --chat or --check");
     if (o.kv != 16 && o.kv != 8 && o.kv != 4) throw std::runtime_error("--kv must be 16, 8 or 4");
     if (o.files.size() > 1 && o.mtp_bench.empty() && o.multi.empty()) throw std::runtime_error("several prompts need --mtp-bench or --multi");
     o.n_gen = !tokens && !o.max_new ? 4096 : o.max_new;

@@ -38,4 +38,11 @@ inline bool utf8_valid(std::string_view s) {
     }
     return true;
 }
+// 壊れた並びを U+FFFD に置き換える
+inline std::string utf8_clean(std::string_view s) {
+    if (utf8_valid(s)) return std::string(s);
+    std::string o;
+    for (size_t p = 0; p < s.size();) utf8_put(utf8_next(s, p), o);
+    return o;
+}
 }

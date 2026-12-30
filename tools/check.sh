@@ -42,7 +42,9 @@ unit)
   wait $a; result $? "kernel_test: $(grep -c '^ok' $T/kernel.txt) ok"; wait $b; result $? call_test; wait $c; result $? "grammar_test: $(tail -1 $T/grammar.txt)"
   $PY tests/grammar_check.py $T/grammar.jsonl > $T/grammar-check.txt 2>&1; result $? "grammar_check: $(tail -1 $T/grammar-check.txt)"; rm -f $T/grammar.jsonl
   $PY tests/image_check.py $T > $T/image-check.txt 2>&1; result $? "image_check: $(grep -c '^ok' $T/image-check.txt) ok"
-  for o in '-t 0' '--kv 5' '--mtp 8' '--ctx 256K' '--check yes'; do timeout 5 $X none.gguf --serve 8110 $o 2>&1 | grep -q "^error: ${o% *} must be"; result $? "refuses $o"; done
+  for o in '-t 0' '--kv 5' '--mtp 8' '--ctx 256K' '--check yes' '--image-max 100'; do timeout 5 $X none.gguf --serve 8110 $o 2>&1 | grep -q "^error: ${o% *} must be"; result $? "refuses $o"; done
+  timeout 5 $X none.gguf $E/a.tok --chat 1 2>&1 | grep -q '^error: a token file takes no'; result $? "refuses a token file with --chat"
+  timeout 5 $X none.gguf --chat 1 -b 0 2>&1 | grep -q '^error: -b 0 cannot'; result $? "refuses -b 0 with --chat"
   fake 8107 fake; server=fake; api 8107 calls; kill $f; fake 8108 fake-memory 20 900; api 8108 memory; server=; kill $f;;
 step) turn; exact step $E/p300.tok --check 1; exact step-mtp $E/p300.tok --check 1 --mtp 2; exact step-image -p '色は?' --image results/vision/shapes.png,results/vision/text.png --check 1 --mtp 2 --npu off;;
 long) turn; exact long $E/long.tok --check 1;;

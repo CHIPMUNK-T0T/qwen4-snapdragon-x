@@ -74,6 +74,7 @@ private:
         std::deque<Mark> marks;   // 戻れる位置の控え (3個まで)
         uint64_t used = 0;   // 最後に使った順番。0 は空き
         const Job * by = nullptr;   // 使用中の要求
+        std::atomic<int> have = 0;   // 使用中に取り終えた長さ (st->have の写し。CPU の番を持たずに伸ばすので、他の worker はこちらを見る)
         void clear() {
             st.reset();
             marks.clear();
@@ -95,6 +96,7 @@ private:
     // メモリ
     int64_t token_bytes() const { return (int64_t) State::token_bytes(o_.kv); }
     int64_t keep_free() const { return (int64_t) o_.keep_free << 20; }
+    int filled(const State & st) const;
     int64_t held(const Slot & s) const;
     int64_t promised() const;
     bool make_room(int64_t need, int64_t most, const Slot * keep = nullptr);
@@ -102,6 +104,7 @@ private:
     // 会話を選ぶ
     Slot & choose(const Job & j, int & from, Hold & cpu);
     Slot & oldest();
+    void take_room(Slot & s, int n, Hold & cpu);
     void rewind(Slot & s, int from);
     int begin(Slot & s, const Job & j);
     static int reusable(const Slot & s, const Job & j);
