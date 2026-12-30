@@ -10,6 +10,7 @@
 namespace qwen4 {
 static_assert(LAY_S_HIST == GDN_V * GDN_DIM * GDN_DIM * 2 && LAY_S_SIZE - LAY_S_HIST == (GDN_CONV - 1) * GDN_CH * 2 && LAY_S_RING == IK_RING * IDX_DIM * 4
     && LAY_S_END - LAY_S_PLE == PLE_RING * HCD * 4);
+static_assert(LAY_LAYERS == N_LAYER && LAY_T == Npu::STEP && LAY_TOP == TOP_BLOCKS && LAY_SEG % POOL == 0);
 // 位置 pos の直前までの状態を写す。畳み込みの履歴は、NPU では直前の3行を古い順に fp16 で持つ
 static void copy_state(State & st, uint8_t * w, int pos, bool to_npu) {
     auto copy = [&](void * mine, uint8_t * its, size_t n) { to_npu ? memcpy(its, mine, n) : memcpy(mine, its, n); };

@@ -29,9 +29,8 @@ struct Kind {
 static const Kind kinds[] = {
     { W_READ, 1, "read memory, 1 thread", "GB/s", 1024e-9, 0 },
     { W_READ, 4, "read memory, 4 threads", "GB/s", 1024e-9, 1 },
-    { W_OPEN4_NEAR, 1, "open 4-bit weights from L2, 1 thread", "M tiles/s", 1e-6, 0 },
-    { W_OPEN4, 1, "open 4-bit weights, 1 thread", "M tiles/s", 1e-6, 0 },
-    { W_OPEN4, 4, "open 4-bit weights, 4 threads", "M tiles/s", 1e-6, 1 },
+    { W_OPEN4, 1, "open 4-bit weights in VTCM, 1 thread", "M tiles/s", 1e-6, 0 },
+    { W_OPEN4, 4, "open 4-bit weights in VTCM, 4 threads", "M tiles/s", 1e-6, 1 },
     { W_OPEN8, 4, "open 8-bit weights, 4 threads", "M tiles/s", 1e-6, 0 },
     { W_HMX_FP16, 1, "HMX fp16", "GMAC/s", 1024e-9, 1 },
     { W_HMX_INT8, 1, "HMX int8", "GMAC/s", 1024e-9, 1 },
@@ -77,25 +76,34 @@ static int moe_error(const __fp16 * y, const float * x, const float * want, cons
         count, gap);
     return error(y, 1) > error(cpu, 1);
 }
+// ファイルを、NPU と共有するメモリの at バイト目から読む。呼び出しの引数で渡すと、32MB を超えたときに、エラーなしで結果が欠ける
+struct SharedFile {
+    unsigned char * base = nullptr;
+    int fd = -1, n = 0, room = 0;
+    SharedFile(const char * path, int at, Alloc alloc) {
+        FILE * f = fopen(path, "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        n = ftell(f), room = (n + at + 4095) / 4096 * 4096;
+        fseek(f, 0, SEEK_SET);
+        base = (unsigned char *) alloc(25, 1, room);
+        const bool ok = base && (int) fread(base + at, 1, n, f) == n;
+        fclose(f);
+        if (ok) fd = ((int (*)(void *))(void *) GetProcAddress(drv, "rpcmem_to_fd"))(base);
+        if (fd >= 0 && sym("fastrpc_mmap", fastrpc_mmap)(3, fd, base, 0, room, FASTRPC_MAP_FD)) fd = -1;
+    }
+};
 // 1層分を、本物の重みと入力で計算する
 static int layer(remote_handle64 h, const char * path, Alloc alloc) {
-    auto to_fd = (int (*)(void *))(void *) GetProcAddress(drv, "rpcmem_to_fd");
     FILE * f = fopen(path, "rb");
-    if (!f || !to_fd) return printf("cannot open %s\n", path), 1;
+    if (!f) return printf("cannot open %s\n", path), 1;
     int kind = -1;
     fread(&kind, 4, 1, f);
-    const int AT = 128 - (kind >= 2 ? 32 : kind ? 24 : 16);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
-    fseek(f, 0, SEEK_END);
-    const int n = ftell(f), room = (n + AT + 4095) / 4096 * 4096;
-    fseek(f, 0, SEEK_SET);
-    auto * base = (unsigned char *) alloc(25, 1, room);
-    if (!base || (int) fread(base + AT, 1, n, f) != n) return printf("cannot read %s\n", path), 1;
     fclose(f);
-    const int fd = to_fd(base);
-    double t0 = Meter::wall();
-    int r = sym("fastrpc_mmap", fastrpc_mmap)(3, fd, base, 0, room, FASTRPC_MAP_FD);
-    printf("share %.0f MB: 0x%x, %.1f ms\n", room / 1048576.0, r, (Meter::wall() - t0) * 1e3);
-    if (r) return 1;
+    const int AT = 128 - (kind >= 2 ? 32 : kind ? 24 : 16);   // 先頭の番号と大きさの後が 128 の倍数に来るようにする
+    const auto [base, fd, n, room] = SharedFile(path, AT, alloc);
+    if (fd < 0) return printf("cannot share %s\n", path), 1;
+    int r = 0;
     const int T = ((const int *) (base + AT))[kind == 2 ? 2 : 1], N = T * 2048,
               SIZE = 2
         * (N
@@ -169,18 +177,17 @@ int main(int argc, char ** argv) {
         return bad;
     }
     for (int i = 3; i < argc; i++) {
-        FILE * f = fopen(argv[i], "rb");
-        if (!f) return printf("cannot open %s\n", argv[i]), 1;
-        fseek(f, 0, SEEK_END);
-        const int n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        auto * p = (unsigned char *) alloc(25, 1, n);
-        if (!p || (int) fread(p, 1, n, f) != n) return printf("cannot read %s\n", argv[i]), 1;
-        fclose(f);
-        r = q4npu_check(h, p, n, text, sizeof text);
-        printf("== %s: 0x%x\n%s", argv[i], r, text);
-        bad |= r;
-        release(p);
+        const SharedFile f(argv[i], 0, alloc);
+        if (f.fd < 0) return printf("cannot share %s\n", argv[i]), 1;
+        text[0] = 0;
+        r = q4npu_check(h, f.fd, f.n, text, sizeof text);
+        const std::string all = text;
+        const bool whole = all.ends_with("end\n");
+        printf("== %s: 0x%x\n%s", argv[i], r, all.substr(0, all.size() - (whole ? 4 : 0)).c_str());
+        if (!whole) printf("FAIL the checks did not run to the end\n");
+        bad |= r || !whole || strstr(text, "FAIL");
+        sym("fastrpc_munmap", fastrpc_munmap)(3, f.fd, f.base, f.room);
+        release(f.base);
     }
     // L2 (1MB) や、システムのキャッシュに収まらない大きさ。1回に 64MB 以上を渡すと、計算は終わるのに
     // 戻り値が (エラーなしで) 0 になる (2026-12-29、32MB までは正しい)

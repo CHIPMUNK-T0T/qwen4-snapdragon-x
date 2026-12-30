@@ -137,7 +137,7 @@ static inline void moe_net(
     meet(team, id);
     for (int s; (s = grab(team)) < S;) {
         uint8_t * d = wgt;
-        Slot * o = slot_next(team, id, &d);
+        Slot * o = slot_next(team, id, &d, SLOT_TILES);
         bf16_to_tiles(m->router + s * 32 * D, D, d, KD);
         o->mul = (Mul) { act, d, mid + s * HTP_TILE, KD, ACT_TILES, G, 1, S };
         slot_post(team, o);

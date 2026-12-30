@@ -25,7 +25,7 @@ static inline float sum_q(HVX_VectorPair a) {   // qf32 の 64個の合計
     return u.f;
 }
 // res、y、inj は hc_net と同じで、先に y を足す (次の hc_net には y を渡さない)。e [T][D]、P: 先頭の位置、ring: CPU が持つ正規化後の値 [位置 % 32][4 * D]、
-// past: 作業用 [9 + T][4 * D] (128の倍数の番地)、w: vtcm。T は 256 まで。照合を短く済ませるため、残差 s0〜s1-1 だけを計算できる
+// past: 作業用 [NBACK + T][4 * D] (128の倍数の番地)、w: vtcm。T は 256 まで。照合を短く済ませるため、残差 s0〜s1-1 だけを計算できる
 static inline void ngram_net(const Ngram * m, const hf * e, hf * res, int P, int T, const hf * y, const hf * inj, float * ring, int s0, int s1, hf * past,
     uint8_t * vtcm, const DeltaTable * tab, Team * team, int id) {
     const int G = groups_of(T), n = team->n;
@@ -44,10 +44,9 @@ static inline void ngram_net(const Ngram * m, const hf * e, hf * res, int P, int
     for (int k; (k = grab(team)) < KD * (1 + s1 - s0);) {
         const int s = k < KD ? 0 : k - KD + s0 * KD;
         const uint8_t * from = (k < KD ? m->value + (size_t) k * HC_STRIP : m->key + (size_t) s * HC_STRIP);
-        if (k % KD + n < KD) fetch(from + n * HC_STRIP, HC_STRIP);
-        Slot * o = slot_take(team, id);
-        uint8_t * d = wgt + (o - team->slot[id]) * KD * HTP_TILE;
-        q8t_to_tiles(from, d, KD);
+        uint8_t * d = wgt;
+        Slot * o = slot_next(team, id, &d, KD);
+        q8t_ahead(from, d, KD, k % KD + n < KD ? from + n * HC_STRIP : 0);
         o->mul = (Mul) { act, d, k < KD ? val + k * HTP_TILE : key + s * HTP_TILE, KD, KD, G, 1, k < KD ? KD : NK };
         slot_post(team, o);
     }

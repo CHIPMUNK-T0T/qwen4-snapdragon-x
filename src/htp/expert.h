@@ -52,6 +52,24 @@ typedef struct {
 // 続きの bytes バイトを L2 に先に頼んでおく (待たない)。次に使う 40KB を頼むと、重みを開く速さが約10倍になる。80KB 以上先だと、4スレッドでは L2 からあふれて遅くなる。
 // CPU と共有していない番地を頼むと、NPU 側のプログラムごと落ちる (2026-12-29)
 static inline void fetch(const uint8_t * p, int bytes) { Q6_l2fetch_AP((void *) p, (uint64_t) 128 << 32 | 128u << 16 | (unsigned) bytes / 128); }
+// Q8_T の n タイル (32 の倍数) を、次の 32タイル (35KB) を先に頼みながら開く。next: 続けて開く重み。0 なら無い
+static inline void q8t_ahead(const uint8_t * w, uint8_t * dst, int n, const uint8_t * next) {
+    enum { STEP = 32 };
+    for (int t = 0; t < n; t += STEP) {
+        const uint8_t * p = t + STEP < n ? w + (size_t) (t + STEP) * Q8T_BYTES : next;
+        if (p) fetch(p, STEP * Q8T_BYTES);
+        q8t_to_tiles(w + (size_t) t * Q8T_BYTES, dst + t * HTP_TILE, STEP);
+    }
+}
+// n バイト (128 の倍数) を、次の 32KB を先に頼みながら写す。next: 続けて写す、同じ大きさの場所。0 なら無い
+static inline void copy_ahead(uint8_t * to, const uint8_t * from, int n, const uint8_t * next) {
+    enum { STEP = 32 << 10 };
+    for (int a = 0; a < n; a += STEP) {
+        if (a + STEP < n) fetch(from + a + STEP, min_i(STEP, n - a - STEP));
+        else if (next) fetch(next, min_i(STEP, n));
+        for (int i = a; i < min_i(a + STEP, n); i += 128) *(HVX_Vector *) (to + i) = *(const HVX_Vector *) (from + i);
+    }
+}
 static inline int groups_of(int T) { return (T + 31) / 32; }
 
 // Expert 1個を、最大 PIECE_T トークンで計算する仕事。重みを 64タイルずつ、メモリの並びの順に 48 に切る: gate 16、up 16、down 16 (32列の帯を4本ずつ)
@@ -118,7 +136,7 @@ static inline void part_run(const Piece * p, int k, const uint8_t * w, Shared * 
     uint8_t * gu = h->mid[(p - h->piece) & 1];
     if (k < PART_IN) {
         uint8_t *d = wgt, *out = k < 16 ? gu + k * HTP_TILE : mid_up(gu, G) + (k - 16) * HTP_TILE;
-        Slot * s = slot_next(team, id, &d);
+        Slot * s = slot_next(team, id, &d, SLOT_TILES);
         const int n = open_strip(w, wide, KD, d);
         s->mul = (Mul) { h->act + p->from * ACT_TILES * HTP_TILE, d, out, n, ACT_TILES, G, 1, k < 16 ? MID_TILES : KF };
         s->then = then_glu, s->h = h, s->p = p, s->k = k % 16;
@@ -127,7 +145,7 @@ static inline void part_run(const Piece * p, int k, const uint8_t * w, Shared * 
     }
     for (int b = 0; b < 4; b += 2) {
         uint8_t * d = wgt;
-        Slot * s = slot_next(team, id, &d);
+        Slot * s = slot_next(team, id, &d, SLOT_TILES);
         const size_t band = KF * (wide ? Q8T_BYTES : Q4T_BYTES);
         const int n = open_strip(w + b * band, wide, KF, d);
         open_strip(w + (b + 1) * band, wide, KF, d + n * HTP_TILE);

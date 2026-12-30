@@ -8,7 +8,7 @@
 #   cpu [試験...]   CPU だけのサーバーで test_api.py を流す。省くと全部 (約12分)
 #   npu [試験...]   NPU 構成のサーバーで流す。省くと全部 (約11分)
 #   handoff         NPU だけ、途中から再開、CPU の続きを NPU で読んだ会話が、CPU だけの会話と合うか。NPU が読む間の生成が、単独と同じか (約3分)
-#   deep [長さ] [間隔]  長い会話を1回で読み、その間も短い会話を続ける。省くと25万トークン、45秒ごと (約1時間)。結果は results/deep/
+#   deep [長さ] [間隔]  長い会話を1回で読み、その間も短い会話を続ける。省くと25万トークン、45秒ごと (約17分)。結果は results/deep/
 #   stop            サーバーの二重起動と終了 (約20秒)
 #   speed <版>      生成の速さを、前の版と交互に測る (約3分。他の作業が無いときに)
 cd "$(dirname "$0")/.."; X=build/release/qwen4.exe; M=models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf; G=models/qwen4-ggml-org/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf; E=results/engine; P=results/mtp/prompts; T=results/check; mkdir -p $T; bad=0

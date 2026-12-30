@@ -4,6 +4,7 @@
 #include "htp/layout.h"
 #include "pack.hpp"
 #include <arm_neon.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -56,8 +57,10 @@ struct Strip {
 class HtpWeights {
     const Gguf & g_;
     std::vector<Strip> & out_;
+    std::map<std::string, const uint8_t *> & at_;
     void strips(const Tensor & t, Type want, int rows, size_t from, uint8_t * dst, const std::string & name) {
         if (t.type != want) throw std::runtime_error("unexpected type of " + name);
+        at_.try_emplace(name, dst);
         const int n = (int) t.ne[0];
         const size_t one = (size_t) n / 32 * (want == Q4_K ? LAY_TILE4 : LAY_TILE8);
         for (int i = 0; i < rows / 32; i++) out_.push_back({ want, n, t.data + row_bytes(want, n) * (from + (size_t) i * 32), dst + one * i });
@@ -82,7 +85,8 @@ class HtpWeights {
     }
 
 public:
-    HtpWeights(const Gguf & g, std::vector<Strip> & out) : g_(g), out_(out) {}
+    // at: 並べ替えた行列の名前 → 番地 (Expert は先頭の 0 番)。CPU も同じ重みで計算する
+    HtpWeights(const Gguf & g, std::vector<Strip> & out, std::map<std::string, const uint8_t *> & at) : g_(g), out_(out), at_(at) {}
     void layer(int il, uint8_t * w) {   // w: lay_layer_size(il) バイト。小さいものはその場で書き、大きいものは out に仕事を足す
         const std::string p = "blk." + std::to_string(il) + ".";
         const char * part[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };

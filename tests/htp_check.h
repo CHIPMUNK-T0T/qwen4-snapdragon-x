@@ -96,13 +96,17 @@ static int check_moe(const uint8_t * file, size_t size, uint8_t * vtcm, char * l
 
     // 重みを開く: 1つずつの計算と比べる
     float e4 = 0, e8 = 0, eb = 0;
-    q4t_to_tiles(f.m.expert[first], work, KD);
+    uint8_t * raw = work + (KD + 2) * HTP_TILE;   // 下駄は、タイル2つおきに1ベクトルずつ、KD タイルの後ろに並ぶ
+    memcpy(raw, f.m.expert[first], KD * Q4T_BYTES);
+    q4t_scaled(raw, work, KD);
     for (int i = 0; i < 32 * D; i += 7) {
         const int c = i / 32, o = i % 32;
         const uint8_t * p = f.m.expert[first] + c / 32 * Q4T_BYTES;
         const int q = p[c % 32 / 8 * 128 + o * 4 + c % 4];
         const hf * d = (const hf *) (p + 512 + o * 4);
-        const float a = (float) d[0] * (c & 4 ? q >> 4 : q & 15) + (float) d[1], b = ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)];
+        const float a = (float) d[0] * (c & 4 ? q >> 4 : q & 15) + (float) d[1],
+                    b = (float) ((hf *) (work + c / 32 * HTP_TILE))[c % 32 / 2 * 64 + o * 2 + (c & 1)]
+            + (float) ((hf *) (work + KD * HTP_TILE))[c / 64 * 64 + o * 2 + (c / 32 & 1)];
         e4 = fmaxf(e4, fabsf(a - b) / (fabsf((float) d[0]) + 1e-9f));
     }
     q8t_to_tiles(s, work, KD);

@@ -52,6 +52,7 @@ enum {
     LAY_ROW = 272,   // KV の1行 (8bit)
     LAY_SEG = 5120,   // 1層分が 5.94MB になる。共有メモリは 2MB 単位で取られる
     LAY_CTX = 1 << 18,   // 会話の長さの上限
+    LAY_TOP = 512,   // 参照する塊の数の上限
     LAY_SEGS = (LAY_CTX + LAY_SEG - 1) / LAY_SEG,
 };
 static inline int lay_is_qsa(int il) { return il % 4 == 3; }

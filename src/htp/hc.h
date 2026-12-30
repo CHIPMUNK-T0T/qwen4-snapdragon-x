@@ -137,10 +137,10 @@ static inline void hc_net(
     meet(team, id);
     for (int k; (k = grab(team)) < HS * HO;) {   // 1つの仕事は、32列の帯の残差1本分
         const int strip = k / HS, s = k % HS;
-        if (k + n < HS * HR) fetch(h->down + (size_t) (k + n) * HC_STRIP, HC_STRIP);
-        Slot * o = slot_take(team, id);
-        uint8_t * d = room + (o - team->slot[id]) * (KD + G * 2 * HS) * HTP_TILE;
-        if (strip < HR) q8t_to_tiles(h->down + (size_t) k * HC_STRIP, d, KD);
+        const uint8_t * w = h->down + (size_t) k * HC_STRIP;
+        uint8_t * d = room;
+        Slot * o = slot_next(team, id, &d, KD + G * 2 * HS);
+        if (strip < HR) q8t_ahead(w, d, KD, k + n < HS * HR ? w + n * HC_STRIP : 0);
         else inj_open(h->inj + (size_t) s * KD * 136, d);
         o->mul = (Mul) { act + (size_t) s * KD * HTP_TILE, d, part + (s * G * HO + strip) * HTP_TILE, KD, HN, G, 1, HO };
         slot_post(team, o);
@@ -169,12 +169,12 @@ static inline void hc_net(
     meet(team, id);
     enum { UP = HR * Q8T_BYTES };   // 32列分
     for (int c; (c = c0 + grab(team)) < c1;) {
-        Slot * o = slot_take(team, id);
-        uint8_t * d = room + (o - team->slot[id]) * (KD + G * 2 * HS) * HTP_TILE;
+        uint8_t * d = room;
+        Slot * o = slot_next(team, id, &d, KD + G * 2 * HS);
         for (int s = 0; s < HS; s++) {
-            const uint8_t * w = h->up + (size_t) (s * KD + 2 * c) * UP;
-            if (c + n < c1) fetch(w + 2 * n * UP, 2 * UP);
-            q8t_to_tiles(w, d + s * 2 * HR * HTP_TILE, 2 * HR);
+            const int s2 = (s + 2) % HS, c2 = c + (s + 2) / HS * n;   // 2つ先 (35KB 先) を頼む
+            if (c2 < c1) fetch(h->up + (size_t) (s2 * KD + 2 * c2) * UP, 2 * UP);
+            q8t_to_tiles(h->up + (size_t) (s * KD + 2 * c) * UP, d + s * 2 * HR * HTP_TILE, 2 * HR);
         }
         o->mul = (Mul) { lo, d, d + KD * HTP_TILE, HR, HR, G, 2 * HS, 2 * HS };
         o->then = then_mix, o->h = (void *) &run, o->k = c;

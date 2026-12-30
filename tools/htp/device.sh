@@ -14,7 +14,7 @@ I="-I$K/incs -I$K/incs/stddef"; S=$R/tools/htp/device
 C="/c/Program Files/LLVM/bin/clang"; "$C.exe" -O1 -w $I -I. -c q4npu_stub.c -o stub.o && "$C++.exe" -std=c++20 -O1 -w -D_CRT_SECURE_NO_WARNINGS $I -I. -I$R/src -I$S $S/host.cpp stub.o -o host.exe || exit 1
 [ "$1" = build ] && exit 0
 D=$(ls /c/Windows/System32/DriverStore/FileRepository/qcnspmcdm8380.inf_arm64_*/libcdsprpc.dll | tail -1)
-V=$(ls $R/build/htp/{v[0-9],q[12],h[12],n[12]}.bin 2>/dev/null)   # q3 は、1回に渡せる 32MB を超える
+V=$(ls $R/build/htp/{v[0-9],q[123],h[12],n[12]}.bin 2>/dev/null)
 if [ "$1" = moe ] || [ "$1" = delta ]; then   # 入力は、エンジンが p512.tok の全 512 トークンで計算した層 20 の値。正解のファイルを作る htp_vectors*.exe は、先に sim.sh を流して作っておく
   B=$R/build/htp; M=$R/models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf; V="--layer $B/${1}20.bin"
   [ -f $B/ffn_all-20.bin ] && [ -f $B/hc_all-20.bin ] || { $R/build/release/qwen4.exe $M $R/results/engine/p512.tok --dump $B/dump.bin --dump-from 0 | tail -1; mkdir -p $B/all

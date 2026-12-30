@@ -1,4 +1,4 @@
-// NPU 側。自作カーネルを、実機で照合し、速さを測る
+// NPU 側のプログラム。エンジンが使う全体の計算 (後半) と、実機での照合と速さの測定
 #include "HAP_compute_res.h"
 #include "HAP_mem.h"
 #include "HAP_perf.h"
@@ -200,11 +200,15 @@ static int start(Job * j, int n) {
     for (int i = 0; i <= TEAM_MAX; i++) free(stack[i]);
     return made == n ? r : -1;
 }
-AEEResult q4npu_check(remote_handle64 h, const unsigned char * file, int size, char * text, int n) {
-    Job j = { .c = (Ctx *) (uintptr_t) h, .kind = 0, .data = file, .n = size, .text = text, .cap = n };
-    if (!j.c->vtcm) return -1;
+AEEResult q4npu_check(remote_handle64 h, int fd, int size, char * text, int n) {
+    Job j = { .c = (Ctx *) (uintptr_t) h, .kind = 0, .n = size, .text = text, .cap = n };
+    uint64 pa;
     text[0] = 0;
-    return start(&j, 1);
+    if (!j.c->vtcm || HAP_mmap_get(fd, (void **) &j.data, &pa)) return -1;
+    const int r = start(&j, 1), at = strlen(text);
+    snprintf(text + at, n - at, "end\n");
+    HAP_mmap_put(fd);
+    return r;
 }
 AEEResult q4npu_time(remote_handle64 h, int what, int threads, int reps, const unsigned char * data, int size, int64 * done, uint64 * cycles, uint64 * us) {
     Ctx * c = (Ctx *) (uintptr_t) h;
@@ -340,7 +344,7 @@ AEEResult q4npu_start(remote_handle64 h, const int * fds, int n) {
     Pass * p = &all.p;
     p->open = open_layer, p->flush = flush, p->moe = &moe_work, p->gate = &delta_gate, p->qsa = &qsa;
     p->x = memalign(128, 2 * D * LAY_T), p->y = memalign(128, 2 * D * LAY_T), all.res = memalign(128, 2 * HS * D * LAY_T);
-    p->past = memalign(128, (size_t) 2 * (9 + PASS_STEP) * HS * D), all.room = memalign(128, qsa_room(LAY_CTX));
+    p->past = memalign(128, (size_t) 2 * (NBACK + PASS_STEP) * HS * D), all.room = memalign(128, qsa_room(LAY_CTX));
     p->ngram = all.ngram = attach(fds[LAY_LAYERS], 0, LAY_N_END, HAP_PROT_READ);
     if (!p->x || !p->y || !all.res || !p->past || !all.room || !p->ngram) return all_free(), -2;
     all.ready = 1;
@@ -368,27 +372,28 @@ AEEResult q4npu_end(remote_handle64 h) {
     all.on = 0;
     return 0;
 }
-AEEResult q4npu_pass(remote_handle64 h, int P, int T, int layers, int threads, int plain, const unsigned char * emb, int en, const unsigned char * words,
+AEEResult q4npu_pass(remote_handle64 h, int P, int T, const unsigned char * emb, int en, const unsigned char * words,
     int wn, const unsigned char * rot, int rn, unsigned char * res, int sn, uint64 * us, int un) {
+    enum { THREADS = 4 };
     static Team team;
     Ctx * c = (Ctx *) (uintptr_t) h;
     Pass * p = &all.p;
-    if (!all.on || threads < 1 || threads > TEAM_MAX || T < 1 || T > LAY_T || layers < 1 || layers > LAY_LAYERS || P < 0 || P + T > all.segs * LAY_SEG)
+    if (!all.on || T < 1 || T > LAY_T || P < 0 || P + T > all.segs * LAY_SEG)
         return -1;
     if (en != 2 * D * T || wn != en || rn != (3 + T) * 64 * 4 || (sn && sn != en * HS) || un != 7
         || ((uintptr_t) emb | (uintptr_t) words | (uintptr_t) rot | (uintptr_t) res) % 128)
         return -3;
-    if (moe_tiles(T, threads) > VTCM / HTP_TILE - 1 || ngram_tiles(PASS_STEP, threads) > VTCM / HTP_TILE - 1) return -4;
+    if (moe_tiles(T, THREADS) > VTCM / HTP_TILE - 1 || ngram_tiles(PASS_STEP, THREADS) > VTCM / HTP_TILE - 1) return -4;
     memset(&team, 0, sizeof team);
-    team.n = threads, team.plain = plain;
-    p->P = P, p->T = T, p->layers = layers, p->failed = 0;
+    team.n = THREADS;
+    p->P = P, p->T = T, p->failed = 0;
     p->emb = (const hf *) emb, p->words = (const hf *) words, p->rot = (const float *) rot, p->res = sn ? (hf *) res : all.res;
     memset(p->us, 0, sizeof p->us);
     qsa_work(&qsa, all.room, P + T);
     hmx_unit_scale(c->vtcm);
     Job j[TEAM_MAX + 1];
-    for (int i = 0; i <= threads; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .pass = p, .team = &team };
-    const int r = start(j, threads + 1);
+    for (int i = 0; i <= THREADS; i++) j[i] = (Job){ .c = c, .kind = 2, .id = i, .pass = p, .team = &team };
+    const int r = start(j, THREADS + 1);
     memcpy(us, p->us, sizeof p->us);
     us[6] = r || p->failed ? 0 : P + T;   // 失敗の番号は、CPU に届くまでに 0 になることがある
     return r || p->failed ? 1 : 0;

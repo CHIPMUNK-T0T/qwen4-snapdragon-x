@@ -29,23 +29,7 @@ static inline HVX_Vector narrow(HVX_Vector a, HVX_Vector b) {
 // 4bit の値 0〜15 を fp16 にする表。命令は、番号の位置の 32bit の下半分を読む
 static const uint32_t q4_table[32] __attribute__((aligned(128))) = { 0x0000, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800, 0x4880, 0x4900,
     0x4980, 0x4a00, 0x4a80, 0x4b00, 0x4b80 };
-// Q4_T の n タイル (32行 x 32n 列)。値 = 4bit * 倍率 + 下駄
-static inline void q4t_to_tiles(const uint8_t * src, uint8_t * dst, int n) {
-    const HVX_Vector table = *(const HVX_Vector *) q4_table, low = Q6_Vb_vsplat_R(15);
-    HVX_Vector * o = (HVX_Vector *) dst;
-    for (int t = 0; t < n; t++, src += Q4T_BYTES) {
-        const HVX_Vector meta = LOAD(src + 512), scale = Q6_Vh_vshuffe_VhVh(meta, meta), offset = Q6_Vh_vshuffo_VhVh(meta, meta);
-        for (int p = 0; p < 4; p++) {
-            const HVX_Vector v = LOAD(src + p * 128), half[2] = { Q6_V_vand_VV(v, low), Q6_Vub_vlsr_VubR(v, 4) };
-            for (int h = 0; h < 2; h++) {
-                const HVX_VectorPair q = Q6_Wh_vlut16_VbVhR(half[h], table, 0);   // 下: 列 0 と 2、上: 列 1 と 3
-                *o++ = mul_add_hf(Q6_Vh_vshuffe_VhVh(Q6_V_hi_W(q), Q6_V_lo_W(q)), scale, offset);
-                *o++ = mul_add_hf(Q6_Vh_vshuffo_VhVh(Q6_V_hi_W(q), Q6_V_lo_W(q)), scale, offset);
-            }
-        }
-    }
-}
-// 同じものから下駄を除き、4bit * 倍率 だけを開く。下駄は、n / 32 タイル (n が 16 なら 1) にまとめて後ろに置く。
+// Q4_T の n タイル (32行 x 32n 列)。値 = 4bit * 倍率 + 下駄 のうち、4bit * 倍率 だけを開く。下駄は、n / 32 タイル (n が 16 なら 1) にまとめて後ろに置く。
 // 入力の後ろに 32個ずつの合計 (sum_weights との積) を足しておけば、同じ行列積の中で下駄の分も足される。足し算と、混んでいる演算器の仕事が減り、2倍以上速い。
 // src と dst は VTCM の中で、src は 128 の倍数から。n は偶数
 #define Q4T_HALF(o, x, scale)                                                   \

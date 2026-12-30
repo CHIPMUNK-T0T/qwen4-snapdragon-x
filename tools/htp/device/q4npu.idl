@@ -4,8 +4,8 @@
 interface q4npu : remote_handle64 {
     // which of the clocks, VTCM and HMX could be reserved
     long info(rout string text);
-    // tests/htp_check.h. 1: a result is wrong
-    long check(in sequence<octet> file, rout string text);
+    // tests/htp_check.h on a file that is already shared (fastrpc_mmap). 1: a result is wrong. The text ends with "end" if every check ran (a failure may arrive as 0)
+    long check(in long fd, in long size, rout string text);
     // work.h on several threads at once. us: how long it took
     long time(in long what, in long threads, in long reps, in sequence<octet> data, rout int64 done, rout uint64 cycles, rout uint64 us);
     // one layer on a file of htp_vectors (MoE), htp_vectors_delta, htp_vectors_qsa or htp_vectors_hc that is already shared (fastrpc_mmap). at: where the file starts
@@ -17,6 +17,6 @@ interface q4npu : remote_handle64 {
     // segs: the KV of one conversation, a buffer per LAY_SEG tokens for the first QSA layer, then the next. A buffer takes its whole size in the address space even if a part is mapped. The state must be written before begin and read after end
     long begin(in sequence<long> segs);
     long end();
-    // T tokens from position P through the first layers. res: fp16 [T][4][2048], or empty. plain: without DMA. us: per kind of work, then P + T if every layer was computed (a failure may arrive as 0)
-    long pass(in long P, in long T, in long layers, in long threads, in long plain, in sequence<octet> emb, in sequence<octet> words, in sequence<octet> rot, rout sequence<octet> res, rout sequence<uint64> us);
+    // T tokens from position P through all the layers. res: fp16 [T][4][2048], or empty. us: per kind of work, then P + T if every layer was computed (a failure may arrive as 0)
+    long pass(in long P, in long T, in sequence<octet> emb, in sequence<octet> words, in sequence<octet> rot, rout sequence<octet> res, rout sequence<uint64> us);
 };

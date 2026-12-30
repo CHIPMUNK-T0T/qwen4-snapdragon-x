@@ -1,6 +1,6 @@
 """長い会話と、長時間の連続使用の試験: test_deep.py <ポート> <原文のフォルダー> [トークン数=250000] [短い会話の間隔 秒=45、0 なら会話なし] [記録の名前=deep]
 原文 (*.go) に合言葉などを埋めて1回で読ませ、その間も短い会話を続ける。読み終えたら、同じ会話で続けて質問する。
-空きメモリ、他のプログラムが使ったコア数、CPU の性能上限を5秒ごとに results/deep/<名前>.csv へ書く。25万トークンで約1時間"""
+空きメモリ、他のプログラムが使ったコア数、CPU の性能上限を5秒ごとに results/deep/<名前>.csv へ書く。25万トークンで約17分"""
 import ctypes, glob, http.client, json, os, re, statistics, struct, subprocess, sys, threading, time
 from ctypes import wintypes as W
 port = int(sys.argv[1]); src = sys.argv[2]; N = int(sys.argv[3]) if len(sys.argv) > 3 else 250000; gap = float(sys.argv[4]) if len(sys.argv) > 4 else 45; name = sys.argv[5] if len(sys.argv) > 5 else 'deep'

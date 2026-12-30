@@ -40,33 +40,33 @@ typedef struct {   // スレッドで共有する、VTCM でない作業場所
     HVX_Vector top[QH][QG], sum[QH][QG];   // それまでの最大値 (fp16 [32行] を先頭に) と、重みの和 (fp32)
     hf raw[3 + QT][QID] __attribute__((aligned(128)));   // 検索キーのもと。先頭の3行は前回までの分
     HVX_Vector wn[4][2 * QB];   // 正規化の重み kn、qn、ikn、iqn。タイルの並び
-    uint32_t *sel, *by, *any,
-        *rt;   // sel [T][stride]: 選んだ塊 (1bit ずつ)、by [stride][組][32]: その行と列を入れ替えたもの、any [組][stride]: 組の誰かが選んだ塊
+    uint32_t *sel, *any, *rt;   // sel [T][stride]: 選んだ塊 (1bit ずつ)、any [組][stride]: 組の誰かが選んだ塊
     // rt [列のタイル][組][16]: 合わせた列の中で選んだ塊。2トークン分ずつ
     int32_t * cells;   // 合わせた塊の番号。同じ組が選んだものを続けて並べる (組ごとに要らないタイルを、まるごと省けるように)
-    uint8_t *who, *score;   // who: 塊ごとの、選んだ組 (1bit ずつ)、score: 点数が VTCM に載らないときの置き場所
+    uint8_t *who, *score;   // who [塊の番号]: 選んだ組 (1bit ずつ)、score: 点数が VTCM に載らないときの置き場所
     uint16_t (*want)[QG];   // [列][組]: 要るタイル (1bit ずつ)
     uint8_t seen[QH][QG];   // これまでの列に、要るタイルがあったか
+    int count[TEAM_MAX][1 << QG];   // スレッドごとの、組の組み合わせごとの塊の数。後で、次に置く番号
     int stride, n_cells, at_tail[QT / 4 + 2];   // at_tail: この回に埋まる塊が、合わせた列の何番目か
 } QsaWork;
 static inline int qsa_words(int n) { return ((n + 3) / 4 / 32 + 1 + 31) & ~31; }   // 位置 n までの塊を 1bit ずつ持つ語の数。128バイトの倍数
-static inline size_t qsa_part(int n, int k) {   // sel、by、any、rt、cells、who、want、score のバイト数
+static inline size_t qsa_part(int n, int k) {   // sel、any、rt、cells、who、want、score のバイト数
     const size_t row = (size_t) qsa_words(n) * 4, tiles = (size_t) n / 32 + 32;
-    const size_t size[8] = { row * QT, row * QT, row * QG, tiles * 64 * QG, ((size_t) n / 4 + 64) * 4, (size_t) n / 4 + 64, (tiles / CT + 1) * 2 * QG,
+    const size_t size[7] = { row * QT, row * QG, tiles * 64 * QG, ((size_t) n / 4 + 64) * 4, (size_t) n / 4 + 64, (tiles / CT + 1) * 2 * QG,
         ((size_t) n / 128 + 2) * 128 * QT / 2 };
     return (size[k] + 127) & ~(size_t) 127;
 }
 static inline size_t qsa_room(int n) {
     size_t s = 0;
-    for (int k = 0; k < 8; k++) s += qsa_part(n, k);
+    for (int k = 0; k < 7; k++) s += qsa_part(n, k);
     return s;
 }
 static inline void qsa_work(QsaWork * w, void * room, int n) {   // room: 128 の倍数の番地から qsa_room(n) バイト
-    uint8_t *p = room, *at[8];
-    for (int k = 0; k < 8; k++) at[k] = p, p += qsa_part(n, k);
+    uint8_t *p = room, *at[7];
+    for (int k = 0; k < 7; k++) at[k] = p, p += qsa_part(n, k);
     w->stride = qsa_words(n);
-    w->sel = (uint32_t *) at[0], w->by = (uint32_t *) at[1], w->any = (uint32_t *) at[2], w->rt = (uint32_t *) at[3], w->cells = (int32_t *) at[4];
-    w->who = at[5], w->want = (uint16_t (*)[QG]) at[6], w->score = at[7];
+    w->sel = (uint32_t *) at[0], w->any = (uint32_t *) at[1], w->rt = (uint32_t *) at[2], w->cells = (int32_t *) at[3];
+    w->who = at[4], w->want = (uint16_t (*)[QG]) at[5], w->score = at[6];
 }
 
 // ---- 正規化と回転 (どれもタイルの並びのまま) ----
@@ -314,9 +314,8 @@ typedef struct {
     const Qsa * m;
     QsaState * st;
     QsaWork * w;
-    const DeltaTable * tab;
-    uint8_t *act, *q, *core, *chunk[2],
-        *mask[2];   // q [ヘッド][組][QB]、core [組][QH][QB]、chunk: K [CT][QB] と V [QB + 1][CT] (最後は全部 1)、mask: 参照する所だけ全ビットが 1 [組][CT]
+    uint8_t *act, *core, *chunk[2],
+        *mask[2];   // core [組][QH][QB]、chunk: K [CT][QB] と V [QB + 1][CT] (最後は全部 1)、mask: 参照する所だけ全ビットが 1 [組][CT]
     const uint8_t * unit;   // HMX の倍率 (hmx_unit_scale)
     int P, T, G;
 } QsaRun;
@@ -460,10 +459,9 @@ static inline void chunk_open(const QsaRun * r, int kv, int c, int i, int thread
 // VTCM は 8MB のうち、hmx_unit_scale を書いた先頭のタイル以外を全部使う (塊を選ぶときの点数の置き場所。ほかは 3,776 タイルまで)
 enum { QSA_POOL = SLOTS * UNIT, QSA_TILES = 4095 };
 static inline void qsa_strip(const uint8_t * w, int next, uint8_t * wgt, Mul m, Team * team, int id) {   // 8bit の重みの 32列。next バイト先を頼んでおく
-    if (next) fetch(w + next, KD * Q8T_BYTES);
-    Slot * o = slot_take(team, id);
-    uint8_t * d = wgt + (o - team->slot[id]) * UNIT * HTP_TILE;
-    q8t_to_tiles(w, d, KD);
+    uint8_t * d = wgt;
+    Slot * o = slot_next(team, id, &d, UNIT);
+    q8t_ahead(w, d, KD, next ? w + next : 0);
     m.wgt = d, o->mul = m;
     slot_post(team, o);
 }
@@ -479,8 +477,8 @@ static inline void qsa_keys(const QsaRun * r, uint8_t * t, uint8_t * wgt, Team *
             qsa_strip(a + (size_t) (s % (N / 2)) * KD * Q8T_BYTES, s % (N / 2) + n < N / 2 ? n * KD * Q8T_BYTES : 0, wgt, m, team, id);
             continue;
         }
-        Slot * o = slot_take(team, id);
-        uint8_t * d = wgt + (o - team->slot[id]) * UNIT * HTP_TILE;
+        uint8_t * d = wgt;
+        Slot * o = slot_next(team, id, &d, UNIT);
         bf16_to_tiles(r->m->ik + (size_t) (s - N) * 32 * D, D, d, KD);
         o->mul = m, o->mul.wgt = d;
         slot_post(team, o);
@@ -533,8 +531,8 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
     if (last > QTOP) {
         uint8_t * iq = free;   // [組][ヘッド][4]
         for (int s; (s = grab(team)) < QIH * 4;) {
-            Slot * o = slot_take(team, id);
-            uint8_t * d = wgt + (o - team->slot[id]) * UNIT * HTP_TILE;
+            uint8_t * d = wgt;
+            Slot * o = slot_next(team, id, &d, UNIT);
             bf16_to_tiles(r->m->iq + (size_t) s * 32 * D, D, d, KD);
             o->mul = (Mul) { r->act, d, iq + s * HTP_TILE, KD, KD, G, 1, QIH * 4 };
             slot_post(team, o);
@@ -547,8 +545,8 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
         const int near = (int) (G * QIH * 4 + (team->n * row + G * 16 * row) / HTP_TILE + 1) <= room;   // 点数が VTCM に載るか
         const Scores o = { near ? copy + team->n * row : w->score, B, P };
         for (int b; (b = grab(team)) < B;) {
-            Slot * s = slot_take(team, id);
-            uint8_t * d = wgt + (s - team->slot[id]) * UNIT * HTP_TILE;
+            uint8_t * d = wgt;
+            Slot * s = slot_next(team, id, &d, UNIT);
             const float * ip = ip_at(r->st, b * 32);
             if (b + team->n < B) fetch((const uint8_t *) ip_at(r->st, (b + team->n) * 32), 4 * QID * min_i(32, last - (b + team->n) * 32) & ~127);
             ip_open(ip, min_i(32, last - b * 32), d);
@@ -558,15 +556,10 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
         }
         meet(team, id);
         for (int i; (i = grab(team)) < (T + 1) / 2;) {
-            const HVX_Vector * s = (const HVX_Vector *) (o.score + i * row);
-            if (!near) {
-                if (i + team->n < (T + 1) / 2) fetch(o.score + (i + team->n) * row, (int) row);
-                HVX_Vector * c = (HVX_Vector *) (copy + id * row);
-                for (int j = 0; j < B; j++) c[j] = s[j];
-                s = c;
-            }
+            const uint8_t * s = o.score + i * row;
+            if (!near) copy_ahead(copy + id * row, s, (int) row, i + team->n < (T + 1) / 2 ? s + team->n * row : 0), s = copy + id * row;
             const int t = i * 2, n[2] = { (P + t + 1) / 4, (P + t + 2) / 4 };
-            pick(s, B, n, w->sel + (size_t) t * w->stride, w->sel + (size_t) (t + 1) * w->stride);
+            pick((const HVX_Vector *) s, B, n, w->sel + (size_t) t * w->stride, w->sel + (size_t) (t + 1) * w->stride);
         }
         meet(team, id);
     }
@@ -579,7 +572,8 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
         if ((P + t + 1) % 4) s[n / 32] |= 1u << n % 32;
     }
     meet(team, id);
-    const int words = min_i((P + T + 3) / 4 / 32 + 1, w->stride);
+    const int words = min_i((P + T + 3) / 4 / 32 + 1, w->stride), n = team->n;
+    HVX_Vector * by = (HVX_Vector *) free;   // [語][組]: sel の行と列を入れ替えたもの。点数は使い終わったので、その跡に置く (262,144 位置で 1,040 タイル)
     for (int i; (i = grab(team)) < G * ((words + 31) / 32);) {   // 行と列を入れ替え、組の誰かが選んだ塊を求める
         const int g = i % G, j = i / G * 32;
         HVX_Vector a[32], any = Q6_V_vzero();
@@ -587,54 +581,64 @@ static inline void qsa_select(const QsaRun * r, uint8_t * free, int room, uint8_
             a[t] = g * 32 + t < T ? *(HVX_Vector *) (w->sel + (size_t) (g * 32 + t) * w->stride + j) : Q6_V_vzero(), any = Q6_V_vor_VV(any, a[t]);
         *(HVX_Vector *) (w->any + g * w->stride + j) = any;
         transpose(a);
-        for (int k = 0; k < 32; k++) ((HVX_Vector *) w->by)[(size_t) (j + k) * QG + g] = a[k];
+        for (int k = 0; k < 32; k++) by[(size_t) (j + k) * QG + g] = a[k];
     }
     meet(team, id);
-    if (id == 0) {   // 合わせた列。選んだ組の組み合わせごとに、隣の組み合わせとは1組しか違わない順 (グレイコード) で並べる
-        int count[1 << QG] = { 0 }, k = 0;
-        for (int pass = 0; pass < 2; pass++) {
-            if (pass) {
-                w->n_cells = k, k = 0;
-                for (int i = 0, n = 0; i < 1 << QG; i++) {
-                    const int c = count[i ^ i >> 1];
-                    count[i ^ i >> 1] = n, n += c;
-                }
-                memset(w->want, 0, (size_t) ((w->n_cells + CHUNK / 4 - 1) / (CHUNK / 4)) * sizeof *w->want);
-            }
-            for (int j = 0; j < words; j++) {
-                uint32_t v[QG], all = 0;
-                for (int g = 0; g < G; g++) all |= v[g] = w->any[g * w->stride + j];
-                for (; all; all &= all - 1, k++) {
-                    const int b = __builtin_ctz(all), c = j * 32 + b;
-                    if (!pass) {
-                        int who = 0;
-                        for (int g = 0; g < G; g++) who |= (v[g] >> b & 1) << g;
-                        w->who[k] = who, count[who]++;
-                        continue;
-                    }
-                    const int at = count[w->who[k]]++;
+    // 合わせた列。選んだ組の組み合わせごとに、隣の組み合わせとは1組しか違わない順 (グレイコード) で並べる。
+    // 語を等分して受け持ち、数えてから、それぞれの置き場所に書く。何本のスレッドで分けても、並びは同じ
+    int * count = w->count[id];
+    memset(count, 0, sizeof w->count[id]);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = words * id / n; j < words * (id + 1) / n; j++) {
+            uint32_t v[QG], all = 0;
+            for (int g = 0; g < G; g++) all |= v[g] = w->any[g * w->stride + j];
+            for (; all; all &= all - 1) {
+                const int b = __builtin_ctz(all), c = j * 32 + b;
+                if (pass) {
+                    const int at = count[w->who[c]]++;
                     w->cells[at] = c;
                     if (c >= P / 4) w->at_tail[c - P / 4] = at;
-                    for (int x = w->who[k]; x; x &= x - 1) w->want[at / (CHUNK / 4)][__builtin_ctz(x)] |= 1 << at % (CHUNK / 4) / 8;
+                    continue;
                 }
+                int who = 0;
+                for (int g = 0; g < G; g++) who |= (v[g] >> b & 1) << g;
+                w->who[c] = who, count[who]++;
             }
         }
-        memset(w->seen, 0, sizeof w->seen);
+        meet(team, id);
+        if (pass) break;
+        if (id == 0) {
+            int k = 0;
+            for (int i = 0; i < 1 << QG; i++)
+                for (int t = 0; t < n; t++) {
+                    const int m = w->count[t][i ^ i >> 1];
+                    w->count[t][i ^ i >> 1] = k, k += m;
+                }
+            w->n_cells = k;
+            memset(w->seen, 0, sizeof w->seen);
+        }
+        meet(team, id);
     }
-    meet(team, id);
-    const int all = (w->n_cells + 7) / 8;
-    for (int i; (i = grab(team)) < all;) {
-        for (int g = 0; g < G; g += 2) {
-            HVX_Vector x = Q6_V_vzero(), y = x;
-            for (int k = 0; k < 8 && i * 8 + k < w->n_cells; k++) {
-                const int c = w->cells[i * 8 + k];
-                const HVX_Vector * v = (const HVX_Vector *) w->by + (size_t) (c / 32) * QG + g;
-                x = Q6_V_vor_VV(x, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[0], c % 32), Q6_V_vsplat_R(1)), k));
-                if (g + 1 < G) y = Q6_V_vor_VV(y, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[1], c % 32), Q6_V_vsplat_R(1)), k));
+    for (int col; (col = grab(team)) * (CHUNK / 4) < w->n_cells;) {   // 列ごとに、対応表と、組ごとに要るタイル
+        uint16_t want[QG] = { 0 };
+        for (int i = 0; i < CT && col * (CHUNK / 4) + i * 8 < w->n_cells; i++) {
+            const int32_t * cell = w->cells + col * (CHUNK / 4) + i * 8;
+            const int m = min_i(8, w->n_cells - col * (CHUNK / 4) - i * 8);
+            int who = 0;
+            for (int k = 0; k < m; k++) who |= w->who[cell[k]];
+            for (int g = 0; g < G; g++) want[g] |= (who >> g & 1) << i;
+            for (int g = 0; g < G; g += 2) {
+                HVX_Vector x = Q6_V_vzero(), y = x;
+                for (int k = 0; k < m; k++) {
+                    const HVX_Vector * v = by + (size_t) (cell[k] / 32) * QG + g;
+                    x = Q6_V_vor_VV(x, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[0], cell[k] % 32), Q6_V_vsplat_R(1)), k));
+                    if (g + 1 < G) y = Q6_V_vor_VV(y, Q6_Vw_vasl_VwR(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v[1], cell[k] % 32), Q6_V_vsplat_R(1)), k));
+                }
+                const HVX_Vector h = Q6_Vh_vpacke_VwVw(y, x);
+                ((HVX_Vector *) w->rt)[(size_t) (col * CT + i) * QG / 2 + g / 2] = Q6_V_vor_VV(h, Q6_Vh_vasl_VhR(h, 8));
             }
-            const HVX_Vector h = Q6_Vh_vpacke_VwVw(y, x);
-            ((HVX_Vector *) w->rt)[(size_t) i * QG / 2 + g / 2] = Q6_V_vor_VV(h, Q6_Vh_vasl_VhR(h, 8));
         }
+        memcpy(w->want[col], want, sizeof want);
     }
     meet(team, id);
 }
@@ -646,8 +650,7 @@ static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P
     const int G = groups_of(T), n = team->n;
     uint8_t *act = vtcm, *pool = act + G * KD * HTP_TILE, *wgt = pool + id * QSA_POOL * HTP_TILE, *core = pool + TEAM_MAX * QSA_POOL * HTP_TILE;
     uint8_t *q = core + G * QH * QB * HTP_TILE, *chunk = q + G * QHK * QB * HTP_TILE, *mask = chunk + 2 * CT * (2 * QB + 1) * HTP_TILE;
-    const QsaRun r = { m, st, w, tab, act, q, core, { chunk, chunk + CT * (2 * QB + 1) * HTP_TILE }, { mask, mask + G * CT * HTP_TILE }, vtcm - HTP_TILE, P, T,
-        G };
+    const QsaRun r = { m, st, w, act, core, { chunk, chunk + CT * (2 * QB + 1) * HTP_TILE }, { mask, mask + G * CT * HTP_TILE }, vtcm - HTP_TILE, P, T, G };
     meet(team, id);
     if (id == 0) {
         norm_weight(m->kn, QT, w->wn[0]), norm_weight(m->qn, QT, w->wn[1]), norm_weight(m->ikn, QID, w->wn[2]), norm_weight(m->iqn, QID, w->wn[3]);
@@ -702,8 +705,8 @@ static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P
                     uint64_t on = 0;
                     for (int g = 0; g < UG && ga + g < G; g++) on |= (uint64_t) w->want[c][ga + g] << 16 * g;
                     if (!on) continue;
-                    Slot * o = slot_take(team, id);
-                    uint8_t * d = wgt + (o - team->slot[id]) * UNIT * HTP_TILE;
+                    uint8_t * d = wgt;
+                    Slot * o = slot_next(team, id, &d, UNIT);
                     o->mul = (Mul) { q + (size_t) ((h - kv * QHK) * G + ga) * QB * HTP_TILE, r.chunk[c & 1], d, QB, QB, min_i(UG, G - ga), J, CT, 0, on };
                     o->then = then_softmax, o->h = (void *) &r, o->k = unit_key(c, h, ga);
                     slot_post(team, o);
@@ -737,11 +740,9 @@ static inline void qsa_net(const Qsa * m, const hf * x, const float * rot, int P
         uint8_t * out = room + (size_t) (SLOTS * N + j % 2 * 2 * G) * HTP_TILE;
         for (int c = 0; c < 2; c++) {
             const uint8_t * weight = m->o + (size_t) (s + c) * STRIDE;
-            if (c == 0) fetch(weight + STRIDE, STRIDE / 2), fetch(weight + STRIDE + STRIDE / 2, STRIDE / 2);
-            else if (s + 2 * n < s1) fetch(weight + (2 * n - 1) * STRIDE, STRIDE / 2), fetch(weight + (2 * n - 1) * STRIDE + STRIDE / 2, STRIDE / 2);
-            Slot * o = slot_take(team, id);
-            uint8_t * d = room + (o - team->slot[id]) * N * HTP_TILE;
-            q8t_to_tiles(weight, d, N);
+            uint8_t * d = room;
+            Slot * o = slot_next(team, id, &d, N);
+            q8t_ahead(weight, d, N, c == 0 ? weight + STRIDE : s + 2 * n < s1 ? weight + (2 * n - 1) * STRIDE : 0);
             o->mul = (Mul) { core, d, out + c * G * HTP_TILE, N, N, G, 1, 1 };
             if (c) o->then = then_rows, o->h = (void *) &rows, o->k = s;
             slot_post(team, o);

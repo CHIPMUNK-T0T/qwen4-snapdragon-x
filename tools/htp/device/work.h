@@ -10,8 +10,7 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
     uint8_t *unit = vtcm, *a = unit + HTP_TILE, *b = a + KD * HTP_TILE, *c = b + KD * HTP_TILE;
     int64_t done = 0;
     size_t at = 0;
-    const int wide = what == W_OPEN8;
-    const size_t strip = KD * (wide ? Q8T_BYTES : Q4T_BYTES);
+    const size_t strip = KD * Q8T_BYTES;
     if (n < 3 * strip) return -1;
     if (what == W_HMX_FP16 || what == W_HMX_INT8 || what >= W_DELTA_CORE) {
         hmx_unit_scale(unit);
@@ -22,16 +21,13 @@ static int64_t work(int what, int reps, const uint8_t * data, size_t n, uint8_t 
     hf w[128];
     for (int i = 0; i < 128; i++) at_row[i] = (int16_t) i, w[i] = 0.125f;
     for (int i = 0; i < reps; i++) switch (what) {
-        case W_OPEN4:
         case W_OPEN8:
-            fetch(data + at + strip, (int) strip);
-            if (wide) q8t_to_tiles(data + at, b, KD);
-            else q4t_to_tiles(data + at, b, KD);
+            q8t_ahead(data + at, b, KD, data + at + strip);
             at = at + 3 * strip <= n ? at + strip : 0;   // 先読みも範囲の中に収める
             done += KD;
             break;
-        case W_OPEN4_NEAR:   // 同じ重みをくり返し開く (L2 に載った状態)
-            q4t_to_tiles(data, b, KD);
+        case W_OPEN4:   // DMA で VTCM に届いたものを開く
+            q4t_scaled(a, b, KD);
             done += KD;
             break;
         case W_HMX_FP16:   // 32トークン x 2048 x 32

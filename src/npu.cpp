@@ -10,7 +10,7 @@
 #include <mutex>
 #include <thread>
 
-static_assert(LAY_SEG == KV_SEG && LAY_ROW == kv_row_bytes(8));
+static_assert(LAY_SEG == KV_SEG && LAY_ROW == kv_row_bytes(8) && LAY_TILE4 == TILE_BYTES && LAY_TILE8 == TILE8_BYTES);
 static HMODULE driver;   // libcdsprpc.dll。ドライバーと一緒に入っている
 template <class F> static F entry(const char * name, F) { return (F) (void *) GetProcAddress(driver, name); }
 extern "C" {   // qaic の作った q4npu_stub.c が呼ぶ
@@ -127,7 +127,7 @@ void Npu::Impl::open(const std::string & dir) {
 void Npu::Impl::weights(const std::string & model, std::vector<int> & fds) {
     const Gguf g(model);
     std::vector<Strip> strips;
-    HtpWeights w(g, strips);
+    HtpWeights w(g, strips, names);
     auto run = [&] {
         std::atomic<size_t> next{ 0 };
         std::vector<std::jthread> team;
@@ -145,20 +145,11 @@ void Npu::Impl::weights(const std::string & model, std::vector<int> & fds) {
         w.layer(il, p);
         run();
         if (il % 8 == 7) drop_file_pages();
-        const std::string b = "blk." + std::to_string(il) + ".";
-        auto name = [&](const char * n, size_t at) { names[b + n + ".weight"] = p + at; };
-        name("ffn_gate_exps", 0), name("ffn_up_exps", LAY_PART), name("ffn_down_exps", 2 * LAY_PART);
-        name("ffn_gate_shexp", LAY_SHARED), name("ffn_up_shexp", LAY_SHARED + LAY_SHARED_PART), name("ffn_down_shexp", LAY_SHARED + 2 * LAY_SHARED_PART);
-        name("hc_attn_down_inject", LAY_HC + LAY_HC_DOWN), name("hc_attn_up", LAY_HC + LAY_HC_UP);
-        name("hc_ffn_down_inject", LAY_HC + LAY_HC_SIZE + LAY_HC_DOWN), name("hc_ffn_up", LAY_HC + LAY_HC_SIZE + LAY_HC_UP);
-        if (lay_is_qsa(il)) name("attn_q", LAY_MIX), name("attn_output", LAY_Q_O), name("attn_k", LAY_Q_K), name("attn_v", LAY_Q_V);
-        else name("attn_qkv_gate", LAY_MIX), name("ssm_out", LAY_D_OUT);
     }
     uint8_t * p = get(LAY_N_END, true);
     fds.push_back(fd(p));
     w.ngram(p);
     run();
-    names["blk.1.ple_key.weight"] = p, names["blk.1.ple_value.weight"] = p + LAY_N_VALUE;
 }
 
 Npu::Npu(const std::string & dir, const std::string & model) : p_(std::make_unique<Impl>()) {
@@ -196,12 +187,11 @@ void Npu::begin(const KvSegments & kv, int n) {
     begin_s = seconds(t);
 }
 const float16_t * Npu::pass(int i, int P, int T, bool want) {
-    constexpr int THREADS = 4;
     const auto t = Clock::now();
     const NpuInput & x = p_->in[i];
     uint64 us[7] = {};
-    check(q4npu_pass(p_->h, P, T, LAY_LAYERS, THREADS, 0, (const uint8_t *) x.emb, T * 2048 * 2, (const uint8_t *) x.words, T * 2048 * 2,
-              (const uint8_t *) x.rot, (3 + T) * 64 * 4, (uint8_t *) p_->res, want ? T * 4 * 2048 * 2 : 0, us, 7),
+    check(q4npu_pass(p_->h, P, T, (const uint8_t *) x.emb, T * 2048 * 2, (const uint8_t *) x.words, T * 2048 * 2, (const uint8_t *) x.rot, (3 + T) * 64 * 4,
+              (uint8_t *) p_->res, want ? T * 4 * 2048 * 2 : 0, us, 7),
         "pass");
     check(us[6] != (uint64) (P + T), "pass");   // 失敗しても、戻り値が 0 で届くことがある。最後まで計算したら P + T が入る
     pass_s += seconds(t);

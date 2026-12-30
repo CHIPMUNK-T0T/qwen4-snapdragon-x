@@ -3,10 +3,11 @@
 #include "layout.h"
 #include "ngram.h"
 #include "qsa.h"
-_Static_assert(
-    LAY_PART == KD * KF * Q4T_BYTES && LAY_TILE8 == Q8T_BYTES && LAY_ROW == QROW && LAY_SEG == QSEG && LAY_T == T_MAX, "layout.h and the kernels differ");
+_Static_assert(LAY_PART == KD * KF * Q4T_BYTES && LAY_TILE4 == Q4T_BYTES && LAY_TILE8 == Q8T_BYTES && LAY_ROW == QROW && LAY_SEG == QSEG && LAY_T == T_MAX,
+    "layout.h and the kernels differ");
 _Static_assert(LAY_HC_INJ - LAY_HC_DOWN == HR * HS * HC_STRIP && LAY_S_HIST == 2 * GV * GD * GD && LAY_S_SIZE - LAY_S_HIST == 2 * 3 * GC,
     "layout.h and the kernels differ");
+_Static_assert(LAY_TOP == QTOP && LAY_S_RING == 4 * QRING * QID && LAY_S_END - LAY_S_PLE == 4 * NRING * HS * D, "layout.h and the kernels differ");
 
 enum { PASS_STEP = 256 };   // MoE 以外は、VTCM の広さのためにこの数ずつ
 typedef struct {
@@ -17,12 +18,12 @@ typedef struct {
     void * ctx;
     const uint8_t * ngram;
     uint8_t *state, *seg[LAY_SEGS];   // layout.h の並び。seg は今の QSA の層の分
-    hf *x, *y, *past;   // 作業用。[T][D]、[T][D]、[9 + PASS_STEP][4 * D]
+    hf *x, *y, *past;   // 作業用。[T][D]、[T][D]、[NBACK + PASS_STEP][4 * D]
     MoeWork * moe;
     DeltaGate * gate;
     QsaWork * qsa;   // qsa_work で、位置 P + T の分まで用意しておく
     // 1回ごとの入力と出力
-    int P, T, layers;   // layers: 計算する層の数 (調べるとき以外は 40)
+    int P, T;
     const hf *emb, *words;   // [T][D]。語の埋め込みと、N-gram の表から引いた値
     const float * rot;   // [3 + T][64]。位置 P - 3 からの回転
     hf * res;   // [T][4][D]。最後の残差
@@ -47,7 +48,7 @@ static void pass_run(Pass * p, uint8_t * vtcm, Team * team, int id) {
         for (int s = 0; s < HS; s++)
             for (int i = 0; i < D; i += 64) STORE(p->res + ((size_t) t * HS + s) * D + i) = LOAD(p->emb + (size_t) t * D + i);
     meet(team, id);
-    for (int il = 0; il < p->layers; il++) {
+    for (int il = 0; il < LAY_LAYERS; il++) {
         if (id == 0) p->failed |= !(p->w = p->open(p->ctx, il));
         meet(team, id);
         if (p->failed) return;

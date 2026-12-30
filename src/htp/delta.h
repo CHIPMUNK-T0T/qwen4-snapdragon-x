@@ -308,7 +308,7 @@ static inline void delta_gates(
     const int G = groups_of(T);
     for (int s; (s = grab(team)) < 2;) {
         uint8_t * d = wgt;
-        Slot * o = slot_next(team, id, &d);
+        Slot * o = slot_next(team, id, &d, SLOT_TILES);
         bf16_to_tiles(m->ba + s * 32 * D, D, d, KD);
         o->mul = (Mul) { act, d, p + s * G * HTP_TILE, KD, ACT_TILES, G, 1, 1 };
         slot_post(team, o);
@@ -439,7 +439,7 @@ static inline void delta_net(const Delta * m, const hf * x, int T, hf * state, h
             for (; next < min_i(mine * IN_STRIPS, j * IN_STRIPS + s + RAWS); next++)
                 feed_ask(&f, team, in_strip(m, h0 + id + next / IN_STRIPS * n, next % IN_STRIPS), STRIP);
             uint8_t * d = wgt;
-            Slot * o = slot_next(team, id, &d);
+            Slot * o = slot_next(team, id, &d, SLOT_TILES);
             const int k = open_strip(feed_take(&f, team), 0, KD, d);
             o->mul = (Mul) { act, d, tiles + (size_t) s * G * HTP_TILE, k, ACT_TILES, G, 1, 1 };
             slot_post(team, o);
@@ -458,8 +458,8 @@ static inline void delta_net(const Delta * m, const hf * x, int T, hf * state, h
     for (int j = 0, next = 0; j < pairs; j++) {
         uint8_t * out = tiles + (size_t) (SLOTS * CORE_TILES + j % 2 * 2 * G) * HTP_TILE;
         for (int c = 0; c < 2; c++) {
-            Slot * o = slot_take(team, id);
-            uint8_t * d = tiles + (o - team->slot[id]) * CORE_TILES * HTP_TILE;
+            uint8_t * d = tiles;
+            Slot * o = slot_next(team, id, &d, CORE_TILES);
             for (int i = 0; i < 2; i++) {
                 for (; next < min_i(pairs * 4, j * 4 + c * 2 + i + RAWS); next++)
                     feed_ask(&f, team, m->out + (size_t) ((s0 + 2 * (id + next / 4 * n)) * 2 + next % 4) * STRIP, STRIP);

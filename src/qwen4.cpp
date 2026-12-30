@@ -60,6 +60,19 @@ void Mark::restore(State & st) const {
     st.mtp_from = mtp_from;
 }
 
+// 先頭 n トークンの KV と検索キー1層分を、続いた並び k、v、ip との間で写す
+static void copy_kv(State & st, int il, int n, uint8_t * k, uint8_t * v, float * ip, bool save) {
+    const size_t row = st.k[il].row;
+    auto copy = [&](void * kept, void * its, size_t bytes) { save ? memcpy(kept, its, bytes) : memcpy(its, kept, bytes); };
+    each_part(n, [&](int a, int c) {
+        for (int h = 0; h < KV_HEADS; h++) {
+            const size_t at = row * ((size_t) n * h + a);
+            copy(k + at, st.k[il].at(h, a), row * c);
+            copy(v + at, st.v[il].at(h, a), row * c);
+        }
+        copy(ip + (size_t) (a / POOL) * IDX_DIM, st.ip[il].at(a / POOL), (size_t) (c / POOL) * IDX_DIM * 4);
+    });
+}
 Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens.begin() + st.pos) {
     for (Image m : st.images)
         if (m.at < st.pos) {
@@ -68,18 +81,10 @@ Prefix::Prefix(const State & st) : mark(st), tokens(st.tokens.begin(), st.tokens
         }
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) {
-            const size_t n = st.k[il].row * (size_t) st.pos;
-            k[il].resize(n * KV_HEADS);
-            v[il].resize(n * KV_HEADS);
+            k[il].resize(st.k[il].row * (size_t) st.pos * KV_HEADS);
+            v[il].resize(k[il].size());
             ip[il].resize((size_t) (st.pos / POOL) * IDX_DIM);
-            each_part(st.pos, [&](int a, int c) {
-                const size_t row = st.k[il].row;
-                for (int h = 0; h < KV_HEADS; h++) {
-                    memcpy(&k[il][n * h + row * a], st.k[il].at(h, a), row * c);
-                    memcpy(&v[il][n * h + row * a], st.v[il].at(h, a), row * c);
-                }
-                std::copy_n(st.ip[il].at(a / POOL), (size_t) (c / POOL) * IDX_DIM, ip[il].begin() + (size_t) (a / POOL) * IDX_DIM);
-            });
+            copy_kv(const_cast<State &>(st), il, st.pos, k[il].data(), v[il].data(), ip[il].data(), true);   // 読むだけ
         }
 }
 void Prefix::load(State & st) const {
@@ -87,16 +92,9 @@ void Prefix::load(State & st) const {
     st.room((int) tokens.size());
     for (int il = 0; il <= N_LAYER; il++)
         if (is_attn(il)) {
-            const size_t n = st.k[il].row * tokens.size();
-            if (n * KV_HEADS != k[il].size()) throw std::runtime_error("the prefix has another KV format");
-            each_part((int) tokens.size(), [&](int a, int c) {
-                const size_t row = st.k[il].row;
-                for (int h = 0; h < KV_HEADS; h++) {
-                    memcpy(st.k[il].at(h, a), &k[il][n * h + row * a], row * c);
-                    memcpy(st.v[il].at(h, a), &v[il][n * h + row * a], row * c);
-                }
-                std::copy_n(ip[il].begin() + (size_t) (a / POOL) * IDX_DIM, (size_t) (c / POOL) * IDX_DIM, st.ip[il].at(a / POOL));
-            });
+            if (st.k[il].row * tokens.size() * KV_HEADS != k[il].size()) throw std::runtime_error("the prefix has another KV format");
+            copy_kv(st, il, (int) tokens.size(), const_cast<uint8_t *>(k[il].data()), const_cast<uint8_t *>(v[il].data()), const_cast<float *>(ip[il].data()),
+                false);
         }
     st.tokens = tokens;
     st.images = images;
