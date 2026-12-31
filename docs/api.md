@@ -1,6 +1,6 @@
 # API サーバー
 
-src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision.cpp の仕様、設計の理由、測定値。
+src/server.cpp、http.cpp、conversations.cpp、reply.hpp、chat.hpp、tool_call.hpp、grammar.cpp、vision.cpp の仕様、設計の理由、測定値。
 
 ## API
 
@@ -29,7 +29,7 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision
 
 ## ツール呼び出し
 
-`tools`、`tool_choice`(none / auto / required / 関数の指定)、`parallel_tool_calls`、`role: tool` に対応。`src/chat.hpp` が messages と tools を公式と同じ番号の列にし、モデルが書いた呼び出しを読み取る。
+`tools`、`tool_choice`(none / auto / required / 関数の指定)、`parallel_tool_calls`、`role: tool` に対応。`src/chat.hpp` が messages と tools を公式と同じ番号の列にし、`src/tool_call.hpp` がモデルの書いた呼び出しを読み取る。
 
 - 照合: `tools/tokenizer/check.py`。ツールの定義・呼び出し・結果を含む乱数の会話 3,000 件で、公式と番号が完全に一致。定義の JSON は Python の `json.dumps` と同じ書き方に直してから番号にする(数の書き方も。`Json::dump`)。
 - 引数の型は tools の定義で決める(`schema_kinds`)。公式の読み取りは `123` のような文字列を数にするので、文字列と定義されていれば文字列のまま渡す。定義に無いものは公式と同じ。
@@ -44,7 +44,7 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision
 
 ## 構造化出力
 
-`response_format`(`json_object`、`json_schema`)と、ツールの `strict: true`。`src/grammar.hpp` が schema を状態機械に変え、選べない語を外してから選ぶ。
+`response_format`(`json_object`、`json_schema`)と、ツールの `strict: true`。`src/grammar.cpp` が schema を状態機械に変え、選べない語を外してから選ぶ。
 
 - 対応: object / array / string / number / integer / boolean / null、`enum`、`const`、`anyOf`、要素 1 個の `allOf`、`$ref`(再帰も)、`required`、`additionalProperties`、文字数、個数、数の上下限。
 - `pattern`、`format`、`multipleOf`、`oneOf`、`uniqueItems`、`prefixItems`、知らないキーワードは 400 で断る(守れない制約を黙って無視しない)。
@@ -56,7 +56,7 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision
 
 ## 画像の入力
 
-`image_url`(`data:` の base64 だけ。http は 400)。user と tool の本文に、何枚でも入れられる。コマンドラインでは `--image a.png,b.png`。
+`image_url`(`data:` の base64 だけ。http は 400)。system、user、tool の本文に、何枚でも入れられる。コマンドラインでは `--image a.png,b.png`。
 
 - 重みは `models/qwen4-mmproj/`(`--mmproj`。モデルの隣にあれば自動で使い、無ければ画像を断る)。約 0.5GB で、最初の画像で載せ、終了まで持つ。
 - ViT は CPU で計算する(27 層、12 スレッド)。64 トークンで 0.14 秒、300 で 0.7 秒、1,024 で 4.5〜5.3 秒、4,096 は 45 秒以上。大きいと急に遅くなるので、1 枚の上限は 1,024 トークン(`--image-max`)。
@@ -83,14 +83,14 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、grammar.hpp、vision
 最大 4 本の会話を同時に進める。NPU が長い入力を読んでいる間、CPU は別の会話を生成する。
 
 - CPU の作業領域と計算スレッドは 1 組だけ(`Model`)。`Turn` で順番に使い、0.1 秒ごとに譲る。譲ってよいのは計算の切れ目だけ: `generate` の 1 巡ごと、`warm_mtp` の 128 トークンごと、CPU の読み込みの 64〜128 トークンごと。
-- NPU を使う間は CPU の番を手放す。`read_npu` の中で、作業領域を使う部分(`commit`)と、番号の列と位置の更新(`advance`)は、引数 `cpu` を通して生成の合間に実行する。番号の列は、他の要求が会話を選ぶときに読むので、番を持たずに書き換えると、解放済みのメモリを読ませることになる。
+- NPU を使う間は CPU の番を手放す。`read_npu` の中で、作業領域を使う部分(`commit`)と、番号の列と位置の更新は、引数 `cpu` を通して生成の合間に実行する。番号の列は、他の要求が会話を選ぶときに読むので、番を持たずに書き換えると、解放済みのメモリを読ませることになる。
 - NPU も 1 本ずつ(`npu_turn_`)。NPU が使用中でも、128 トークン以上(`npu_min`)で、NPU の残り(順番待ちを含む。`npu_left_`)が自分の長さの 4 倍(`NPU_WAIT`)以下なら待つ(2026-12-29)。それより長く待つなら CPU で読む。25 万トークンの後ろに来た短い質問が、読み終わるまで待たされないため。
 - CPU で読み始めた後に他の会話が始まったら、残りが 128 トークン以上(`npu_min`)あれば NPU に渡す(`Conversations::read`)。
 - 会話の返却は、完了を知らせる前に行う(すぐ来る続きの質問が、使用中の会話に当たらないように)。中止した要求を送り直したときは、前の要求が会話を手放すのを待って使い回す。
 - 二重化しないこと(2026-12-26): 重みは共有。KV も、CPU と NPU が同じメモリを読み書きする。残っている重複は、共通の出だしの写し(1 トークン約 12KB。会話ごとにも持つ)と、戻るための控え(約 35MB × 最大 3 個)。
 - 確認: 8 件を同時に送った答えは、1 件ずつの答えと完全に同じ(`mix`、CPU のみ)。NPU が 4,000 トークンを読む間のチャットも、単独のときと同じ文章(`both`)。
 - 実測(コードの質問): 最初の文字まで 0.09 → 0.12 秒、生成 61.1 → 49.4 tok/s(NPU の読み込みと同時)。複数を同時に生成したときの速さは、次の「まとめての生成」。
-- llama.cpp との比較(2026-12-29、各 2 回、順番を逆にして 2 巡、他の作業 0.71 コア以下。`tools/bench/interference.py`、記録は `results/interference/2026-12-29.jsonl`)。8,647 トークンのコードを読ませる間、短い質問を続けた。llama.cpp は b13689(同じ mixA3、CPU、12 スレッドで読み込み、先読みなし)。
+- llama.cpp との比較(2026-12-29、各 2 回、順番を逆にして 2 巡、他の作業 0.71 コア以下。記録は `results/interference/2026-12-29.jsonl`)。8,647 トークンのコードを読ませる間、短い質問を続けた。llama.cpp は b13689(同じ mixA3、CPU、12 スレッドで読み込み、先読みなし)。
 
   | | 長い入力の最初の文字 | その間の他の会話(読み終わるまでに完了したもの) |
   |---|---|---|

@@ -12,7 +12,7 @@
 - **長さによらない状態**(DeltaNet の状態と履歴、検索キーと N-gram の輪。33MB)だけは、NPU 用の作業領域に写して渡し、読み終えたら写し戻す。途中で失敗や取り消しがあっても、会話は元のまま。
 - 512 トークンずつ計算する。次の 512 トークンの入力(埋め込み、N-gram の表引き、回転)は、NPU の計算中に別のスレッドで用意する。N-gram の表はファイルのままなので、512 トークン分の行を `PrefetchVirtualMemory` で先に頼む。
 - 電源、クロック、VTCM、HMX は、読む間だけ取り(`q4npu_begin`)、終わったら返す(`q4npu_end`)。取るのに約 1 ms。
-- **計算の後に返した失敗の番号は、CPU に 0(成功)として届くことがある。** 最後の層まで計算したら `us[6]` に P + T を書き、CPU はそれで成功を確かめる。
+- **計算の後に返した失敗の番号は、CPU に 0(成功)として届くことがある。** 最後の層まで計算したら `us[TIMES]` に P + T を書き、CPU はそれで成功を確かめる。
 - MTP を使うときは、末尾 4,096 トークンまでの最終層の残差も受け取り、MTP 層のキャッシュを CPU で作る(`warm_mtp`)。
 - KV が 16 / 4 bit のときと、画像の部分は CPU で読む。NPU が失敗したときも、残りを CPU で読む。
 - 確認は `check.sh handoff`: 5,335 トークンを、NPU だけ、途中(5,122)から再開、CPU の続きを NPU、の 3 通りで読み、CPU だけの会話と比べる。小分けの境目をまたぐ。
@@ -80,7 +80,7 @@
 llama.cpp に対する KLD は「自作カーネル」の「40 層の通し」。
 
 - 長文の記憶: 54,866 トークンの文章(llama.cpp のソース)の 3 / 27 / 50 / 73 / 96% の位置に埋めた合言葉 5 つを、すべて正しく答えた(GenieX の版の NPU で読み、8bit の KV。1 回のみ)。読み込みは平均 166 tok/s、約 5.5 分。入力は `tools/bench/needle.py <.cpp のフォルダー> <出力> <文字数>` で作る。
-- 25 万トークンの記憶(GenieX の版。API、Go の標準ライブラリ 249,505 トークン、8bit の KV。`results/deep/`): 2〜97% の 8 か所に埋めた合言葉、離れた 2 つの数の合計、書き換えた定数を、すべて正しく答えた(3 回)。12.5 万トークンでも 8 か所すべて(NPU と CPU で 1 回ずつ)。
+- 25 万トークンの記憶(GenieX の版。API、Go の標準ライブラリ 249,505 トークン、8bit の KV。自作の版での結果は `results/deep/`): 2〜97% の 8 か所に埋めた合言葉、離れた 2 つの数の合計、書き換えた定数を、すべて正しく答えた(3 回)。12.5 万トークンでも 8 か所すべて(NPU と CPU で 1 回ずつ)。
 
 ## NPU と CPU の境目
 
@@ -250,9 +250,9 @@ llama.cpp に対する KLD は「自作カーネル」の「40 層の通し」�
   - 計算の後に返した失敗の番号も、0 で届く(-5 と 1000 で確認。引数の確認で返した -1 は `0x200` で届く)。
   - 1 回の呼び出しの引数に 64MB 以上を渡すと、計算は終わるのに、戻り値(`rout` の整数)がエラーなしで 0 になる。32MB までは正しい。重みは引数で渡さず、先に共有しておく。
   - `l2fetch` で、共有していない番地を頼むと NPU 側のプログラムが落ちる(`0x8000040d`、その後の呼び出しは `0x200`)。PC と NPU の本体は無事で、次の起動から普通に使える。
-- 実機で動かす条件(2026-12-28 に確認): **起動の設定が今のままだと、NPU のドライバーは自作の証明書の署名を受け付けない。** 証明書を「信頼されたルート」と「信頼された発行元」に登録し、`signtool verify /pa` が通る状態でも、`open: 0x80000406` で断られた。Qualcomm の `libggml-htp-v73.so` は、元の `.cat`(発行元は Microsoft Windows Hardware Compatibility Publisher)なら写しでも開け、自作の鍵で署名した `.cat` に替えると断られるので、原因は `.so` や開き方ではなく署名にある。存在しないファイルでも同じ番号になる。llama.cpp の手順(`docs/backend/snapdragon/windows.md`)もテスト署名モードを求めている。手順:
+- 実機で動かす条件(2026-12-28 に確認): **Windows の普通の起動の設定だと、NPU のドライバーは自作の証明書の署名を受け付けない。** 証明書を「信頼されたルート」と「信頼された発行元」に登録し、`signtool verify /pa` が通る状態でも、`open: 0x80000406` で断られた。Qualcomm の `libggml-htp-v73.so` は、元の `.cat`(発行元は Microsoft Windows Hardware Compatibility Publisher)なら写しでも開け、自作の鍵で署名した `.cat` に替えると断られるので、原因は `.so` や開き方ではなく署名にある。存在しないファイルでも同じ番号になる。llama.cpp の手順(`docs/backend/snapdragon/windows.md`)もテスト署名モードを求めている。手順:
   1. `bash tools/htp/sign.sh`: この PC だけの鍵を作り、`libq4npu.cat` に署名する(ファイルを作るだけ)。NPU のプログラムを変えるたびに流し直す。
-  2. PowerShell で `tools\htp\trust.ps1`(利用者が実行する。管理者の確認画面が出る): 証明書を登録する。`-Remove` で取り消せる。
-  3. テスト署名モード(利用者が操作する): BitLocker の回復キー(C と D)の控えを確かめ、`manage-bde -protectors -disable C: -RebootCount 0` で一時停止し、Surface の UEFI(音量を上げるキー + 電源)で Secure Boot を切り、`bcdedit /set testsigning on` で再起動し、`manage-bde -protectors -enable C:` で再開する。自作のカーネルを使う間は、ずっとこの設定が要る。戻すときは逆の順。
+  2. PowerShell で `tools\htp\trust.ps1`(管理者の確認画面が出る): 証明書を登録する。`-Remove` で取り消せる。
+  3. テスト署名モード(これで動いた。Windows の守りを弱める設定): BitLocker の回復キー(C と D)の控えを確かめ、`manage-bde -protectors -disable C: -RebootCount 0` で一時停止し、Surface の UEFI(音量を上げるキー + 電源)で Secure Boot を切り、`bcdedit /set testsigning on` で再起動し、`manage-bde -protectors -enable C:` で再開する。自作のカーネルを使う間は、ずっとこの設定が要る。戻すときは逆の順。
   - 鍵(`build/htp/key/q4npu.pfx`)を読めるプログラムは、この PC に信頼される署名を作れる。使わなくなったら、証明書を取り消して鍵も消す。
 - NPU 側のプログラムが使う OS の関数は、実機で動いている既存のライブラリか SDK の一覧にあるものだけ(`qurt_thread_exit` だけは SDK の部品が使っていることを根拠にした)。
