@@ -39,9 +39,11 @@ private:
     size_t line_end(size_t limit, const char * error);
     void read_head(Request & r);
     void read_chunks(std::string & body);
+    [[noreturn]] void too_large(int status, const char * what);
     SOCKET s_;
     const std::atomic<bool> & stopping_;
     std::string in_;   // 受け取って、まだ使っていない分
     bool gone_ = false;
+    bool unread_ = false;   // 大きすぎて断り、相手がまだ送っている
 };
 }

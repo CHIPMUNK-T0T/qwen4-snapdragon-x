@@ -347,7 +347,8 @@ void Suite::refusals() {
              R"({"type":"integer","exclusiveMinimum":4,"exclusiveMaximum":5})", R"({"type":"number","exclusiveMinimum":4,"exclusiveMaximum":4})",
              R"({"enum":[]})", R"({"type":"string","enum":[1]})",
              R"({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"string"}})", R"({"type":"array","items":false})",
-             R"({"allOf":[{},{}]})", R"({"type":"string","anyOf":[{"minLength":1}]})", R"([1])", R"({"type":"integer","minimum":1e200})" }) {
+             R"({"allOf":[{},{}]})", R"({"type":"string","anyOf":[{"minLength":1}]})", R"([1])", R"({"type":"integer","minimum":1e200})",
+             R"({"type":"number","minimum":0e-99999999999})" }) {
         n++;
         try {
             of(s);

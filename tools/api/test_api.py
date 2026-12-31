@@ -212,6 +212,8 @@ def test_http():
     check("garbage", ok(raw(b"hello\r\n\r\n", 1), 400))
     check("two lengths", ok(raw(P + b"Content-Length: 1\r\nContent-Length: 2\r\n\r\n", 1), 400))
     check("huge", ok(raw(P + b"Content-Length: 99999999999\r\n\r\n", 1), 413))
+    big = 70 << 20  # 本文を送っている相手にも、断った理由が届く
+    check("huge body", ok(raw(P + b"Content-Length: %d\r\n\r\n" % big + b" " * big, 1), 413))
     check("huge header", ok(raw(b"GET / HTTP/1.1\r\n" + b"a: " + b"b" * 70000, 1), 431))
     # 途中で切断したら、計算を止めて次の要求にすぐ応える
     s = socket.create_connection(("127.0.0.1", port))

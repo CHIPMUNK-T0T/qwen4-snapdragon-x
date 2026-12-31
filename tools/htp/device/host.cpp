@@ -115,8 +115,9 @@ static int layer(remote_handle64 h, const char * path, Alloc alloc) {
     int bad = 0;
     auto run = [&](int threads, int reps, __fp16 * o) {
         r = q4npu_layer(h, fd, AT, n, threads, reps, (unsigned char *) o, SIZE, text, sizeof text, &cyc, &us);
-        if (r || !us) printf("FAIL layer 0x%x\n%s", r, text);
-        return !r && us;
+        const bool ok = !r && us && !strstr(text, "FAIL");   // 照合の失敗は、番号が 0 で届くことがあるので、文でも見る
+        if (!ok) printf("FAIL layer 0x%x\n%s", r, text);
+        return ok;
     };
     if (!run(1, 1, first)) return 1;
     printf("%s", text);

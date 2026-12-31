@@ -35,6 +35,12 @@ Connection::Connection(SOCKET s, const std::atomic<bool> & stopping) : s_(s), st
 }
 Connection::~Connection() {
     shutdown(s_, SD_SEND);
+    // 届いた分を残して閉じると、Windows は接続を打ち切り、相手は断った理由を読めない。5秒まで読み捨てる
+    char b[65536];
+    for (const ULONGLONG end = GetTickCount64() + 5000; unread_ && !stopping_ && GetTickCount64() < end;) {
+        const int w = wait(100);
+        if (w < 0 || (w && recv(s_, b, sizeof b, 0) <= 0)) break;
+    }
     closesocket(s_);
 }
 bool Connection::send(std::string_view b) {
@@ -70,6 +76,10 @@ bool Connection::more(int seconds) {
     if (!stopping_) gone_ = gone_ || closed();
     return false;
 }
+void Connection::too_large(int status, const char * what) {
+    unread_ = true;
+    throw Refused{ status, what };
+}
 void Connection::need(size_t n) {
     while (in_.size() < n)
         if (!more(30)) throw Refused{ 408, "request timed out" };
@@ -85,7 +95,7 @@ size_t Connection::line_end(size_t limit, const char * error) {
 bool Connection::read(Request & r) {
     r = {};
     while (in_.find("\r\n\r\n") == std::string::npos) {
-        if (in_.size() > MAX_HEAD) throw Refused{ 431, "request headers are too large" };
+        if (in_.size() > MAX_HEAD) too_large(431, "request headers are too large");
         if (more(in_.empty() ? 60 : 30)) continue;
         if (in_.empty() || stopping_ || gone_) return false;
         throw Refused{ 408, "request timed out" };
@@ -97,7 +107,7 @@ bool Connection::read(Request & r) {
     if (chunked) read_chunks(r.body);
     else if (r.has("content-length")) {
         const size_t n = length(r.value("content-length"), 10);
-        if (n > MAX_BODY) throw Refused{ 413, "the request is too large" };
+        if (n > MAX_BODY) too_large(413, "the request is too large");
         need(n);
         r.body = in_.substr(0, n);
         in_.erase(0, n);
@@ -136,7 +146,7 @@ void Connection::read_chunks(std::string & body) {
     for (;;) {
         size_t p = line_end(1024, "malformed chunk");
         const size_t n = length(std::string_view(in_).substr(0, std::min(p, in_.find(';'))), 16);
-        if (n > MAX_BODY || body.size() + n > MAX_BODY) throw Refused{ 413, "the request is too large" };
+        if (n > MAX_BODY || body.size() + n > MAX_BODY) too_large(413, "the request is too large");
         in_.erase(0, p + 2);
         if (!n) {   // 終わり。後ろに付く見出しは読み捨てる
             do {

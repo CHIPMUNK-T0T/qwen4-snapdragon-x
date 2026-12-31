@@ -7,6 +7,7 @@
 #include <cmath>
 #include <ctime>
 #include <random>
+#include <system_error>
 
 namespace qwen4 {
 namespace {
@@ -379,12 +380,17 @@ public:
                 continue;
             }
             open_++;
-            std::thread([this, s] {
-                try {
-                    talk(s);
-                } catch (...) {}
+            try {
+                std::thread([this, s] {
+                    try {
+                        talk(s);
+                    } catch (...) {}
+                    open_--;
+                }).detach();
+            } catch (const std::system_error &) {   // スレッドを作れない。この接続だけをあきらめる
+                closesocket(s);
                 open_--;
-            }).detach();
+            }
         }
         fprintf(stderr, "stopping\n");
         { std::lock_guard g(mu_); }

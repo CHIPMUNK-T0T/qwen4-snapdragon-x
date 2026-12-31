@@ -312,7 +312,7 @@ private:
             const size_t e = std::min(s.find_first_of("eE"), s.size()), d = std::min(s.find('.'), e);
             std::string a = s.substr(p, d - p), b = d < e ? s.substr(d + 1, e - d - 1) : "";
             const int x = e < s.size() ? std::atoi(s.c_str() + e + 1) : 0;
-            if (std::abs(x) > 400) throw Bad{ "a limit is too large or too precise: " + s };
+            if (x > 400 || x < -400) throw Bad{ "a limit is too large or too precise: " + s };
             if (x > 0) {
                 b.append((size_t) std::max(0, x - (int) b.size()), '0');
                 a += b.substr(0, (size_t) x);
