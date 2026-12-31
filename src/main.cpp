@@ -5,7 +5,7 @@
 // 番号の列で使う: qwen4 <model.gguf> <tokens.txt> [-n 生成数]。<|image_pad|> 1個が、--image の画像1枚になる
 //   共通: [-t スレッド数] [-tp 長い Prefill のスレッド数] [-b まとめるトークン数 (0 で1トークンずつ)] [--kv 16|8|4]
 //         [--mtp 先読み数 (生成時の既定は2、0で使わない)] [--mtp-model MTPのGGUF] [--npu on|off|NPU のプログラムのフォルダー (番号の列で使うときの既定は off)] [--npu-min N]
-//   照合: [--dump 途中結果.bin] [--dump-from 開始位置] (1トークンずつ計算する) [--state-out 状態.own]
+//   照合: [--dump 途中結果.bin] [--dump-from 開始位置] (1トークンずつ計算する)
 //         [--image-dump 番号の列と画像の埋め込み] (tools/ref/vision_ref.cpp 用)
 // 調査用の機能 (--check、--bench、--multi など) は src/probe.cpp
 #include "cli.hpp"
@@ -205,38 +205,6 @@ static void write_layer(FILE * f, const char * name, int il, const float * x, in
     write_tensor_head(f, il < 0 ? name : name + ("-" + std::to_string(il)), c, 1);
     fwrite(x, 4, (size_t) c, f);
 }
-// 入力を読み終えた時点の状態 (tools/npu/state.py で読む)
-static void write_state(const std::string & path, const State & st) {
-    FILE * f = fopen(path.c_str(), "wb");
-    if (!f) throw std::runtime_error("cannot open state file");
-    const int n = st.pos;
-    fwrite(&n, 4, 1, f);
-    auto ring = [&](const std::vector<float> & v, int keep, int size, int width) {   // 環状に持つ畳み込みの履歴の、最後の keep 個
-        for (int p = 0; p < keep; p++) {
-            const int at = n - keep + (p + keep - n % keep) % keep;
-            fwrite(&v[(size_t) ((at + size) % size) * width], 4, (size_t) width, f);
-        }
-    };
-    for (int il = 0; il < N_LAYER; il++) {
-        if (is_attn(il)) {
-            for (const KvCache * c : { &st.k[il], &st.v[il] })
-                for (int p = 0; p < n; p++)
-                    for (int h = 0; h < KV_HEADS; h++) {
-                        float x[KV_DIM];
-                        kv_get(c->bits, c->at(h, p), x);
-                        fwrite(x, 4, KV_DIM, f);
-                    }
-            each_part(n / POOL * POOL, [&](int a, int c) { fwrite(st.ip[il].at(a / POOL), 4, (size_t) (c / POOL) * IDX_DIM, f); });
-        } else {
-            ring(st.conv[il], GDN_CONV - 1, CONV_RING, GDN_CH);
-            const std::vector<float> x(st.s[il].begin(), st.s[il].end());
-            fwrite(x.data(), 4, x.size(), f);
-        }
-    }
-    ring(st.ple, PLE_HIST, PLE_RING, HCD);
-    fclose(f);
-}
-
 // 入力を1回読み、続きを生成する。tk が無ければ番号で出す
 static int run(Session & s, const Tokenizer * tk) {
     const Options & o = s.o;
@@ -266,10 +234,6 @@ static int run(Session & s, const Tokenizer * tk) {
     fprintf(stderr, "prompt %d tokens, %.2f tok/s\n", rest, rest / seconds(t));
     if (!one_by_one) s.m.prof.print(rest);
     s.m.prof.reset();
-    if (!o.state_out.empty()) {
-        s.m.commit(st);
-        write_state(o.state_out, st);
-    }
 
     t = Clock::now();
     int shown = 0;

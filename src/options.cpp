@@ -77,7 +77,6 @@ Options parse_options(int argc, char ** argv) {
         { "--dump", &o.dump },
         { "--dump-from", Int{ &o.dump_from, 0, CTX } },
         { "--image-dump", &o.image_dump },
-        { "--state-out", &o.state_out },
         { "--check", Int{ &o.check, 0, 1 } },
         { "--npu-logits", &o.npu_logits },
         { "--npu-check", Int{ &o.npu_check, 0, CTX } },

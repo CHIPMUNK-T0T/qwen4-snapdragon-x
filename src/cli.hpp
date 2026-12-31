@@ -26,7 +26,7 @@ struct Options : ServeOptions {
     std::string npu_dir, mtp_path;
     bool npu_must = false;   // NPU を使えないときに、CPU に切り替えずに終わる
     // 調査用 (probe.cpp)
-    std::string dump, image_dump, state_out, bench, deep, multi, npu_logits, mtp_dump, mtp_bench;
+    std::string dump, image_dump, bench, deep, multi, npu_logits, mtp_dump, mtp_bench;
     int dump_from = 0, check = 0, both = 0, npu_check = 0, npu_repeat = 0, kv_from = 0;
 };
 Options parse_options(int argc, char ** argv);

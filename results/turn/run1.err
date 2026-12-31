@@ -1,9 +1,0 @@
-METER idle     0 tokens   3.013 s     0.0 tok/s | SYS   6.9 W PSU   6.9 W CPU   0.7 W | cores own  0.0 other  0.4 | meter 3.02 s
-METER NPU    512 tokens   5.491 s    93.2 tok/s | SYS  19.8 W PSU  19.7 W CPU   8.3 W | cores own  1.1 other  0.6 | meter 5.02 s
-METER CPU   1024 tokens   5.903 s   173.5 tok/s | SYS  71.0 W PSU  51.7 W CPU  46.9 W | cores own 11.4 other  0.5 | meter 6.05 s
-METER CPU   1024 tokens   6.269 s   163.4 tok/s | SYS  61.2 W PSU  51.0 W CPU  34.9 W | cores own 11.6 other  0.3 | meter 7.06 s
-METER NPU   1024 tokens   7.256 s   141.1 tok/s | SYS  22.0 W PSU  21.3 W CPU   8.8 W | cores own  1.1 other  0.5 | meter 7.06 s
-METER NPU   1024 tokens   6.093 s   168.1 tok/s | SYS  18.9 W PSU  18.9 W CPU   6.7 W | cores own  1.0 other  0.5 | meter 6.02 s
-METER CPU   1024 tokens   6.245 s   164.0 tok/s | SYS  61.2 W PSU  49.6 W CPU  38.7 W | cores own 11.4 other  0.4 | meter 7.04 s
-METER CPU   2048 tokens  13.850 s   147.9 tok/s | SYS  50.8 W PSU  48.6 W CPU  29.5 W | cores own 11.4 other  0.6 | meter 14.10 s
-METER NPU   2048 tokens  11.264 s   181.8 tok/s | SYS  21.5 W PSU  21.3 W CPU   8.1 W | cores own  1.1 other  0.4 | meter 12.08 s
