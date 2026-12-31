@@ -2,6 +2,20 @@
 
 Surface Laptop 7(Snapdragon X Elite X1E80100、メモリ 64GB、Windows 11 ARM64)専用に書いた、`Qwen4-35B-A3B` の推論エンジンと OpenAI 互換サーバーです。他のモデルや PC に合わせる作りにはしていません。
 
+> **English**: A from-scratch inference engine and OpenAI-compatible server for `Qwen4-35B-A3B` on Snapdragon X Elite (Windows on Arm). Long prompts are read on the Hexagon NPU with hand-written HVX / HMX kernels, and tokens are generated on the CPU, sharing the same weights and KV cache in memory. The engine does not use llama.cpp or ggml. The documentation is in Japanese.
+
+```mermaid
+flowchart LR
+    A["OpenAI 互換<br>API<br>会話 4 本"] --> B{"振り分け"}
+    B -->|"長い文章"| N["NPU<br>HVX / HMX<br>読み込み"]
+    B -->|"短い文章<br>画像"| C["CPU<br>読み込み"]
+    N --> G["CPU<br>8 スレッド<br>先読み (MTP)<br>生成"]
+    C --> G
+    M[("共有メモリ<br>重み<br>KV キャッシュ")] <--> N
+    M <--> C
+    M <--> G
+```
+
 - 長い入力は NPU(Hexagon)で読み、生成は CPU 8 スレッドで行います。重みも KV キャッシュも NPU と CPU で共有し、二重に持ちません。NPU の計算部品(HVX / HMX)も自作で、llama.cpp や ggml は使っていません。
 - 先読み(MTP)を使います。出力は、先読みなしの greedy と完全に同じです。
 - KV キャッシュは 16 / 8 / 4 bit から選べます(既定は 8)。
@@ -17,7 +31,21 @@ AC 電源、KV 8 bit での実測です。生成は先読み 2 個(4 本同時�
 | 4 本同時の生成 | 合計 約 80 tok/s |
 | NPU の読み込み | 2K で約 485、12.5 万の位置で約 300、25 万で約 260 tok/s(長いほうは、短い会話を同時に生成しながらの値) |
 
-測り方と条件、llama.cpp との比較は、生成が [docs/engine.md](docs/engine.md)、NPU の読み込みと電力が [docs/npu.md](docs/npu.md)、4 本同時が [docs/api.md](docs/api.md) にあります。
+同じ PC での llama.cpp(b13689、CPU)との比較です。
+
+| 場面 | このエンジン | llama.cpp |
+|---|---|---|
+| 8,647 トークンの入力の、最初の文字まで(短い会話を続けながら) | 24.9 秒 | 73〜80 秒 |
+| その間に終わった短い会話 | 10 件 | 0 件 |
+| 長い入力 4 本を同時に(合計 36,388 トークン) | 101 秒、2.1 kJ | 346 秒、15.6 kJ |
+| 生成(日本語 / 英語 / コード) | 43〜44 / 48〜49 / 60〜61 tok/s | 26 / 27 / 34 tok/s |
+| 生成 1 トークンの電力量(同上) | 1.12〜1.21 / 0.99〜1.29 / 0.78〜1.04&nbsp;J | 1.81 / 1.84 / 1.52&nbsp;J |
+
+電力量は PC 全体の値です。このエンジンは各 2 回、llama.cpp は 1 行目と 2 行目が 2 回、ほかは 1 回の測定です。生成の llama.cpp は、先読みの有無で良いほうの値です。
+
+25 万トークンの入力は 13.8 分で読みます。NPU の計算に GenieX の llama.cpp を使っていた前の版では 54〜56 分でした。
+
+測り方と条件は、生成が [docs/engine.md](docs/engine.md)、NPU の読み込みと電力が [docs/npu.md](docs/npu.md)、4 本同時が [docs/api.md](docs/api.md) にあります。
 
 ## 必要なもの
 
@@ -39,8 +67,11 @@ AC 電源、KV 8 bit での実測です。生成は先読み 2 個(4 本同時�
 ## ビルドと使い方
 
 ```bash
-# 初回だけ。NPU のプログラムと、エンジンが使う呼び出し口を作る (Hexagon SDK が要る)
+# 初回だけ。NPU のプログラムと、エンジンが使う呼び出し口を作る
+# Hexagon SDK を使う。CPU だけで使うときも要る
 bash tools/htp/device.sh build
+# NPU を使うときだけ。先に docs/npu.md の「実機で動かす条件」を読む
+bash tools/htp/sign.sh
 
 cmake --preset release && cmake --build --preset release
 
@@ -51,6 +82,17 @@ build/release/qwen4.exe models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf --chat 1
 # サーバー (http://127.0.0.1:8080/v1)
 build/release/qwen4.exe models/qwen4-mixA3/Qwen4-35B-A3B-mixA3.gguf --serve 8080
 ```
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Hello"}],
+    "stream": true
+  }'
+```
+
+NPU を使わないときは `--npu off` を付けます。署名も、テスト署名モードも要りません。
 
 サーバーは 127.0.0.1 だけで待ち受けます。認証はありません。モデルを載せると、メモリを 18〜22GB 使います。
 
