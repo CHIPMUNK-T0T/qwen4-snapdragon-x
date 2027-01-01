@@ -636,6 +636,7 @@ private:
         const Json *ty = get(*s, "type"), *more = get(*s, "additionalProperties");
         if (!ty || ty->s != "object") throw Bad{ "#: the parameters of a strict function must be of type object" };
         if (more && (more->kind != Json::BOOL || more->b)) throw Bad{ "#: additionalProperties must be false in a strict function" };
+        if (get(*s, "enum") || get(*s, "const")) throw Bad{ "#: enum and const are not supported for the whole parameters of a strict function" };
         const auto [props, must] = members(*s, "#");
         int now = end;
         for (size_t i = props.size(); i--;) {

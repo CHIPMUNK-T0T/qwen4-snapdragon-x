@@ -40,9 +40,9 @@ public:
         j.tools = read_tools(r_.find("tools"));
         j.one_call = r_.find("parallel_tool_calls") && !flag(r_, "parallel_tool_calls");
         read_tool_choice(j);
+        read_sampling(j);
         read_format(j);
         read_messages(j);
-        read_sampling(j);
         return std::move(a_);
     }
 
@@ -111,6 +111,7 @@ private:
             if (way != "text" && way != "json_object" && way != "json_schema")
                 throw bad("response_format must be of type text, json_object or json_schema", "response_format");
             json = way != "text";
+            if (json && !j.stop.empty()) throw bad("stop cannot be used with json_object or json_schema", "stop");
             if (way == "json_schema") {   // strict の指定によらず、必ず守らせる
                 const Json * w = x->find("json_schema");
                 schema = w ? w->find("schema") : nullptr;
@@ -320,7 +321,7 @@ private:
     bool fail(const std::string & why) {
         const Refused e{ j_.error, why };
         if (!a_.stream) throw e;
-        chunk("data: " + error_json(e) + "\n\n");
+        if (chunk("data: " + error_json(e) + "\n\n") && !q_.old) c_.send("0\r\n\r\n");   // 本文の終わり。無いと、通信の失敗に見える
         return false;
     }
     bool delta(const std::string & d, const std::string & finish = "") {
@@ -493,9 +494,15 @@ private:
         }
         cv_.notify_all();
         struct Leave {
-            Job & j;
-            ~Leave() { j.cancel = true; }
-        } leave{ *a.job };   // どの経路で抜けても、計算を続けさせない
+            Server & server;
+            const std::shared_ptr<Job> & job;
+            ~Leave() {
+                job->cancel = true;
+                // 全 worker が使用中でも、切断した要求が待ち枠を占め続けないようにする。
+                std::lock_guard lock(server.mu_);
+                std::erase(server.queue_, job);
+            }
+        } leave{ *this, a.job };
         return Completion(c, q, a).run();
     }
 

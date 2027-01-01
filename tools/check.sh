@@ -45,12 +45,12 @@ unit)
   for o in '-t 0' '--kv 5' '--mtp 8' '--ctx 256K' '--check yes' '--image-max 100'; do timeout 5 $X none.gguf --serve 8110 $o 2>&1 | grep -q "^error: ${o% *} must be"; result $? "refuses $o"; done
   timeout 5 $X none.gguf $E/a.tok --chat 1 2>&1 | grep -q '^error: a token file takes no'; result $? "refuses a token file with --chat"
   timeout 5 $X none.gguf --chat 1 -b 0 2>&1 | grep -q '^error: -b 0 cannot'; result $? "refuses -b 0 with --chat"
-  fake 8107 fake; server=fake; api 8107 calls; kill $f; fake 8108 fake-memory 20 900; api 8108 memory; server=; kill $f;;
+  fake 8107 fake; server=fake; api 8107 calls; kill $f; fake 8108 fake-memory 20 900; api 8108 memory queue; server=; kill $f;;
 step) turn; exact step $E/p300.tok --check 1; exact step-mtp $E/p300.tok --check 1 --mtp 2; exact step-image -p '色は?' --image results/vision/shapes.png,results/vision/text.png --check 1 --mtp 2 --npu off;;
 long) turn; exact long $E/long.tok --check 1;;
 multi) turn; "$X" $M $E/p300.tok,$E/p512.tok,$P/ja1.tok,$P/code.tok -n 32 --multi 2,1 > $T/multi.txt 2>&1; n=$(grep -c 'same output' $T/multi.txt); [ "$n" = 10 ]; result $? "multi: $n of 10 the same as one by one";;
 same) turn; a=$T/old.dump; b=$T/new.dump; rm -f $a $b; dump() { $1/qwen4.exe $M $E/p300.tok --dump $2 --dump-from 280 --mtp 0 -n 2 > /dev/null 2>&1; }; dump "$1" $a && dump build/release $b && [ -s $a ] && cmp $a $b; result $? "layers and logits equal $1 ($(stat -c %s $a) bytes)"; rm -f $a $b;;
-cpu) serve cpu 8105 --npu off; [ $# = 0 ] && set -- basic http image combo json tools exact slots share mix agent team; api 8105 "$@";;
+cpu) serve cpu 8105 --npu off; [ $# = 0 ] && set -- basic http image combo json tools exact slots share mix agent team queue; api 8105 "$@";;
 npu) serve npu 8106; [ $# = 0 ] && set -- basic http image combo json tools share both long agent; api 8106 "$@"; $PY tools/api/policy.py 8106; r=$?; p=$(grep '^slot' results/api/npu.log | tail -4 | awk '{ printf "%d", !/ 0 of them on the NPU/ }'); [ $r = 0 ] && [ "$p" = 0110 ]; result $? "NPU reads 600 tokens, and 100 while another is written ($p)"; ! grep -i 'NPU failed' results/api/npu.log; result $? "no NPU failure";;
 deep) serve deep 8109; $PY tools/api/test_deep.py 8109 "$(go env GOROOT)/src" ${1:-250000} ${2:-45} deep${1:-250000} 2>&1 | tee $T/deep.txt; tail -1 $T/deep.txt | grep -q '^all passed'; result $? "deep ${1:-250000}"
   set -- $(sed -n 's/.* kept, \([0-9]*\) read in [0-9.]* s, \([0-9]*\) of them on the NPU.*/\1 \2/p' results/api/deep.log | sort -n | tail -1); [ $((${2:-0} * 10)) -ge $((${1:-1} * 9)) ]; result $? "the NPU read ${2:-0} of the ${1:-0} tokens"; ! grep 'NPU failed' results/api/deep.log; result $? "no NPU failure";;

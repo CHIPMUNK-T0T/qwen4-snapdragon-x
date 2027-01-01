@@ -9,10 +9,12 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、chat.hpp、tool_call
 - `src/conversations.cpp`: 計算は 4 本の worker が会話を 1 つずつ受け持ち(下の「同時動作」)、接続ごとのスレッドは解釈と送信だけをする。相手が切断したら計算を止める。長い入力を読む間は、5 秒ごとに SSE のコメントで進み具合を送る。
 - ポートは、モデルを読む前に確保する(`take_port`)。以前は 2 つ目のサーバーが重みを全部載せてから断られ、空きメモリが 0.8GB まで減った。モデルを使うプログラムを 2 つ同時に動かさないこと(1 つ 18〜22GB、NPU を使うと読み込み中はさらに要る)。
 - 接続はこの PC の中からだけ(127.0.0.1)。ブラウザーで開いた他のサイトから使われないよう、`Host` と `Origin` も確かめる。
-- 対応: 逐次出力、`temperature`、`top_p`、`top_k`(独自の追加)、`seed`、`stop`、`max_tokens`、`reasoning_effort`(medium は high として扱う)、`stream_options.include_usage`。思考は `reasoning_content` で返す。`tools` は下の「ツール呼び出し」、`response_format` は「構造化出力」、画像は「画像の入力」。`n` > 1、logprobs、penalty、`min_p`、`verbosity`、`chat_template_kwargs` と `enable_thinking`(代わりに `reasoning_effort`)、`guided_json` など、音声、動画、Web 検索は 400 で断る(無視して違う結果を返さない)。何も変えない値(0 や空)は受け入れる。一覧は `refuse_unsupported`。知らない名前とメッセージの `name` は無視する(`user` や `metadata` を付けるアプリが多いため)。
+- 対応: 逐次出力、`temperature`、`top_p`、`top_k`(独自の追加)、`seed`、`stop`(4 個まで。JSON の出力とは併用できず、400 で断る)、`max_completion_tokens`、`max_tokens`(前者を優先)、`reasoning_effort`(medium は high として扱う)、`stream_options.include_usage`。思考は `reasoning_content` で返す。`tools` は下の「ツール呼び出し」、`response_format` は「構造化出力」、画像は「画像の入力」。`n` > 1、logprobs、penalty、`min_p`、`verbosity`、`chat_template_kwargs` と `enable_thinking`(代わりに `reasoning_effort`)、`guided_json` など、音声、動画、Web 検索は 400 で断る(無視して違う結果を返さない)。何も変えない値(0 や空)は受け入れる。一覧は `refuse_unsupported`。知らない名前とメッセージの `name` は無視する(`user` や `metadata` を付けるアプリが多いため)。
 - 指定が無いときは、公式の推奨値(温度 1.0、top_p 0.95、top_k 20)。毎回同じ答えが要るときは `temperature: 0`。思考は公式の既定が high だが、ここでは off。
 - `src/sampler.hpp`: 1 語に乱数を 1 個だけ使う。先読みは、本体の確率から選んだ語と一致したときだけ受理するので、確率は変わらず、同じ seed なら先読みの有無で出力も同じ(10 文章で確認)。
 - 会話の保持(`Conversations`): 4 本。続きの質問では増えた分だけを読む。DeltaNet の状態は巻き戻せないので、返答の書き出しの直前を控える(`Mark`、約 35MB、1 本に 3 個まで)。再生成、質問の書き直し、思考文を消した履歴は、控えから続ける。5 本目が来ると、一番長く使っていない会話を捨てる。
+- 待ち行列は 64 件まで(超えると 503)、要求の本文は 64MB まで(超えると 413)。相手が切断した要求は、待ち行列からすぐに消す。前は、4 本とも長い生成をしている間に切断と再送が続くと、取り消した要求で 64 件が埋まり、新しい要求を 503 で断っていた(2027-01-01)。
+- ほかの入口: `GET /v1/models`、`GET /v1/models/qwen4-35b-a3b`、`GET /health`。
 - 自分が生成した返答は、文章から作り直さず元の番号の列を使う(`Replies`)。切り方が変わると、保持した会話と合わなくなるため。
 - 試験: まとめて流すなら `tools/check.sh cpu` / `npu`。1 つずつなら `bash tools/api/serve.sh 8091 cpu --npu off` で起動し、`uv run --no-project --python cpython-3.12-windows-aarch64 --with openai python -X utf8 tools/api/test_api.py basic|http|exact|slots|share|mix|team|tools|agent|json|image|combo 8091`(`json` は `--with jsonschema`、`image` と `combo` は `--with pillow` も要る。`combo` は画像、ツール、JSON、同時動作の組み合わせ)。`exact` は、使い回した結果が最初から読み直した結果と同じかを見る(CPU だけのとき)。`record` は先読みの有無の比較用、`long` と `both` は NPU 用。二重起動と終了の試験は `tools/api/test_stop.py`(サーバーは自分で起動する)。止めるのは `bash tools/api/stop.sh cpu`(終わるまで待つ。待たずにビルドすると exe を書き換えられず、古い exe を試すことになる)。
 - 実測(GenieX の版の NPU): 2,253 トークンの後の続きの質問(29 トークン)は、0.36 秒で返答が終わった(最初は 10.0 秒)。
@@ -38,7 +40,8 @@ src/server.cpp、http.cpp、conversations.cpp、reply.hpp、chat.hpp、tool_call
 - 逐次出力の途中で切れた・崩れた呼び出しは、引数の JSON が必ず読めない形で終わる(`CallStream::spoil`)。LangChain(`langchain-core` 1.9.6)は、切れた JSON を補って実行してしまうため。副作用として、OpenAI 公式の `.stream()` + strict で切れたときの例外が、`LengthFinishReasonError` ではなく `ValueError` になる。
 - 型が `["string", "null"]` のように null を許す引数では、モデルが書いた `None` を null として渡す。文字列の "None" は、この種の引数では渡せない。
 - `none` のときも定義は残し、呼び出しの印だけを選べなくする(定義を消すと先頭から読み直しになるため)。モデルは調べたふりの答えを書くことがある。
-- `strict: true` は文法で強制する(下の「構造化出力」)。
+- `tools` に無い関数の呼び出しは、文章として返し、理由 `unknown_function` を `tool_call_errors` に入れる。
+- `strict: true` は文法で強制する(下の「構造化出力」)。引数全体に付いた `enum` と `const` は 400 で断る(各引数の中では使える)。
 - アプリが引数の順や数の書き方、前後の空白を変えて送り返しても、元の番号の列を使う(`Replies`)。`reasoning_content` を返さないアプリでは、その返答から読み直す。
 - 確認: `call_test.exe`(乱数の呼び出し。逐次と一括、公式の読み取りとの比較)、`test_api.py calls`(モデル不要。`build/release/fake_server.exe <model.gguf> <ポート>` に対して使う)、`tools`、`agent`(小さなバグを直す課題を、思考 off / low とも 5 回の呼び出しで完了)。実際のアプリでの確認は下の「opencode での確認」。
 

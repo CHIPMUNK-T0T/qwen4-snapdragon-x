@@ -515,12 +515,13 @@ void Suite::tool_calls() {
     int no = 0;
     for (const char * s : { R"({"type":"object","properties":{"a":{"type":["string","integer"]}}})", R"({"type":"object","properties":{"a":{"enum":["1",1]}}})",
              R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}})", R"({"type":"object","properties":{},"additionalProperties":true})",
-             R"({"type":"object","properties":{"a>b":{"type":"string"}}})", R"({"$ref":"#/$defs/a"})" })
+             R"({"type":"object","properties":{"a>b":{"type":"string"}}})", R"({"$ref":"#/$defs/a"})", R"({"type":"object","const":{"x":1}})",
+             R"({"type":"object","enum":[{"x":1},{"x":2}]})" })
         try {
             Grammar::make(false, nullptr, { tool(s) }, true);
             printf("  not refused: %s\n", s);
         } catch (const Refused & r) { no++; }
-    check("refuses unclear tool parameters", no == 6);
+    check("refuses unclear tool parameters", no == 8);
     const std::vector<Json> refs{ tool(
         R"({"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"null"}]},"b":{"$ref":"#/properties/a/anyOf/0"}},"required":["b"]})") };
     const std::string x = "\n<function=f>\n<parameter=b>\n12345\n</parameter>\n</function>\n";

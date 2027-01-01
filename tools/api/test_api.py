@@ -14,10 +14,11 @@ agent   ファイルを読み書きする小さなエージェント
 json    文法で縛った生成 (--with jsonschema が要る)。ファイルを付けると、結果を書き出すか、あれば比べる (先読みの有無で比べる)
 image   画像の入力 (Pillow が要る)
 combo   画像、ツール、JSON、逐次出力の組み合わせ (Pillow が要る)
+queue   4本の生成中に、待っている要求を80回切断しても、次の要求を断らないか
 record  乱数を使う生成の結果をファイルに書く (先読みの有無で比べる)
 long    長い入力と、その続き、途中での切断"""
 
-import json, os, socket, sys, threading, time
+import http.client, json, os, socket, sys, threading, time
 from openai import OpenAI, BadRequestError, LengthFinishReasonError
 
 mode = sys.argv[1]
@@ -622,6 +623,17 @@ def test_calls():
         and not err,
         f"{[len(x['args']) for x in p]} pieces",
     )
+    r, (p, fin, err, t, _) = both(call(P("path", "a.py"), name="nope"))
+    check(
+        "a function that is not in tools is returned as text",
+        not got(r)
+        and not p
+        and r.choices[0].finish_reason == fin == "stop"
+        and [e["code"] for e in errs(r)] == [e["code"] for e in err] == ["unknown_function"]
+        and t == text(r)
+        and "<function=nope>" in t,
+        (r.choices[0].finish_reason, fin, errs(r), err),
+    )
     # 名前, 返答, 一括での finish, 逐次での finish, 逐次で送った引数 (None: 呼び出しとして送らない), 理由
     for name, q, f0, f1, sent, want in [
         (
@@ -1131,6 +1143,14 @@ def test_memory():  # 1トークン 13.4KB。2万トークンの会話は、控�
     check("too long is refused with 503", r and r[0] == 503 and "not enough memory" in r[1], r)
     r = refused(lambda: stream(talk("big", 64000)))
     check("and when streaming", r and "not enough memory" in r[1], r)
+    h = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    h.request("POST", "/v1/chat/completions", json.dumps({"messages": talk("big", 64000), "stream": True}), {"Content-Type": "application/json"})
+    try:
+        r = h.getresponse().read().decode()
+    except http.client.IncompleteRead as e:
+        r = repr(e)
+    h.close()
+    check("the refused stream ends properly", r.startswith("data: ") and "not enough memory" in r, r[-200:])
     x = [kept(ask(more(n, 20000))) for n in "bd"]
     check("refusing dropped nothing", min(x) > 19000, x)
     x = kept(ask(more("a", 20000)))
@@ -1252,6 +1272,14 @@ def test_json():
         except ValueError:
             return False
         return not list(Draft202012Validator(s).iter_errors(v))
+
+    for name, f in (("json_object", {"type": "json_object"}), ("json_schema", form(obj(a={"type": "string"})))):
+        for st in (False, True):
+            try:
+                ask("JSONで", response_format=f, stop=["}"], stream=st, max_tokens=20)
+                check(f"{name} with stop is refused, stream {st}", False)
+            except BadRequestError as e:
+                check(f"{name} with stop is refused, stream {st}", e.param == "stop", e.param)
 
     S = {"type": "string"}
     I = {"type": "integer"}
@@ -1826,6 +1854,48 @@ def test_combo():
         [x[:4] for x in one] == [x[:4] for x in out],
         [i for i in range(4) if one[i][:4] != out[i][:4]],
     )
+
+
+def test_queue():
+    def post(q, **k):
+        b = json.dumps({"messages": [{"role": "user", "content": q}], "temperature": 0, **k}).encode()
+        s = socket.create_connection(("127.0.0.1", port), timeout=300)
+        s.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b
+        )
+        return s
+
+    long = [
+        post(f"数字を1から順に、終わらずに書き続けて。{i} " + "1、2、3、" * 120, stream=True, max_tokens=4000) for i in range(4)
+    ]
+    for s in long:
+        s.recv(4096)
+    for i in range(80):
+        s = post(f"hello {i}", max_tokens=8)
+        time.sleep(0.03)
+        s.close()
+    time.sleep(1.5)
+    out = {}
+
+    def go(st):
+        s = post("東京", max_tokens=16, stream=st)
+        d = b""
+        while x := s.recv(65536):
+            d += x
+        out[st] = d
+
+    th = [threading.Thread(target=go, args=(st,)) for st in (False, True)]
+    for t in th:
+        t.start()
+    time.sleep(2)
+    check("80 dropped requests leave room in the queue", not out, {k: v[:60] for k, v in out.items()})
+    for s in long:
+        s.close()
+    for t in th:
+        t.join(120)
+    for st in (False, True):
+        check(f"and the next one is answered, stream {st}", b" 200 " in out.get(st, b"")[:20], out.get(st, b"")[:60])
 
 
 def test_record():

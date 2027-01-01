@@ -187,8 +187,9 @@ inline bool read_call(std::string_view s, const std::vector<Json> & tools, Call 
         return note("bad_function_name", "the function name is not closed with >", s.data() + C::F.size());
     }
     if (out.name.empty()) return note("bad_function_name", "the function name is empty", s.data() + C::F.size());
-    s = s.substr(e + 1, s.size() - C::FE.size() - e - 1);
     const C::Spec spec = C::spec(tools, out.name);
+    if (!spec.known) return note("unknown_function", "the function is not in tools", s.data() + C::F.size());
+    s = s.substr(e + 1, s.size() - C::FE.size() - e - 1);
     while (!(s = C::left(s)).empty()) {
         key.clear();
         if (!s.starts_with(C::P)) return note("unexpected_text", "expected <parameter=name> or </function>", s.data());
