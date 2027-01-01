@@ -1,4 +1,4 @@
-"""公開 BF16 GGUF から、配分Aで 8bit から再量子化していた重みだけを Range 取得する (全体113GBのうち約3.5GB)。
+"""公開 BF16 GGUF から、原本に差し替える重みだけを Range 取得する (全体113GBのうち約3.4GB)。
 使い方: python -I fetch_dense_bf16.py <保存先ディレクトリ>   途中で止めても、取得済みのテンソルは飛ばして再開する"""
 
 import concurrent.futures as cf, http.client, json, os, re, sys, time
@@ -40,7 +40,8 @@ for i in (1, 2):
     base = (r.p + al - 1) // al * al
     for n, d, ty, off in ts:
         if WANT.search(n):
-            assert ty == 30, (n, ty)
+            if ty != 30:
+                sys.exit(f"{n}: BF16 の重みが必要です (型番号 {ty})")
             sz = 2
             for x in d:
                 sz *= x
@@ -61,6 +62,8 @@ def get(j):
         for a in range(7):
             try:
                 b = fetch(url, off + len(buf), off + min(sz, len(buf) + CH) - 1)
+                if not b:
+                    raise OSError(f"{n}: empty response")
                 break
             except (OSError, http.client.HTTPException):
                 if a == 6:

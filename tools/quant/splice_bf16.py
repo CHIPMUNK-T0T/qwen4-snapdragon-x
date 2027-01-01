@@ -59,16 +59,46 @@ def load(p):
     return r.b[:kvend], al, ts
 
 
-idx = json.load(open(os.path.join(dense, "index.json")))
+# 40 層共通の 2 個、DeltaNet 30 層の 2 個、出力の 1 個。blk.40 は別ファイルの MTP 層。
+expected = {"output.weight"}
+for i in range(40):
+    expected.update(f"blk.{i}.{key}.weight" for key in ("hc_attn_up", "hc_attn_down_inject"))
+    if i % 4 != 3:
+        expected.update(f"blk.{i}.{key}.weight" for key in ("attn_qkv_gate", "ssm_out"))
+
+
+def require_names(source, names):
+    missing = expected - names
+    if missing:
+        sys.exit(f"{source}: 差し替える重みが {len(missing)} 個不足しています: " + ", ".join(sorted(missing)[:5]))
+
+
+def shape(dims):  # 量子化後の GGUF では末尾に 1 が補われる
+    return tuple(dims) + (1,) * (4 - len(dims))
+
+
+with open(os.path.join(dense, "index.json"), encoding="utf-8") as f:
+    idx = {n: item for n, item in json.load(f).items() if not n.startswith("blk.40.")}
+require_names("BF16", idx.keys())
+if extra := idx.keys() - expected:
+    sys.exit("BF16: 予期しない重み: " + ", ".join(sorted(extra)[:5]))
+
 O = {}
 for p in orig:
     for n, d, ty, off, sz in load(p)[2]:
-        O[n] = (p, T[ty][0], off, sz)
-skip = [n for n in idx if n not in O]
-assert all(n.startswith("blk.40.") for n in skip), skip  # blk.40 は MTP 層で、本体の GGUF には無い
-for n in skip:
-    del idx[n]
-print("skipped (MTP layer):", skip)
+        if n not in expected:
+            continue
+        if n in O or T[ty][0] != "Q8_0" or shape(d) != shape(idx[n]["dims"]):
+            sys.exit(f"{p}: {n} が重複しているか、型または形状が違います")
+        O[n] = (p, off, sz)
+require_names("Q4_K_M", O.keys())
+head, al, ts = load(base)
+require_names("mixA", {t[0] for t in ts})
+for n, d, ty, off, sz in ts:
+    if n in idx:
+        size = int(np.prod(d)) * 2
+        if shape(d) != shape(idx[n]["dims"]) or size != idx[n]["bytes"] or os.path.getsize(os.path.join(dense, n + ".bin")) != size:
+            sys.exit(f"{n}: mixA と BF16 の形状またはファイルサイズが一致しません")
 
 
 def check(n):  # ggml の quantize_row_q8_0 と同じ式
@@ -78,9 +108,8 @@ def check(n):  # ggml の quantize_row_q8_0 と同じ式
     inv = np.where(d > 0, np.float32(1) / np.where(d > 0, d, 1), 0).astype("<f4")
     y = (x * inv[:, None]).astype("<f8")
     q = (np.sign(y) * np.floor(np.abs(y) + 0.5)).astype("i1")
-    p, ty, off, sz = O[n]
-    assert ty == "Q8_0", (n, ty)
-    b = np.fromfile(p, "u1", sz, offset=off).reshape(-1, 34)
+    p, off, sz = O[n]
+    b = np.fromfile(p, "u1", sz, offset=off).reshape(len(d), 34)
     return (
         int((b[:, 2:].view("i1") != q).sum()),
         q.size,
@@ -92,21 +121,20 @@ def check(n):  # ggml の quantize_row_q8_0 と同じ式
 with ThreadPoolExecutor(4) as ex:
     res = list(ex.map(check, idx))
 bad = [n for n, (a, _, c, _) in zip(idx, res) if a or c]
+bad_scales = [n for n, r in zip(idx, res) if r[2]]
 print(
     f"Q8_0 check: {len(idx)} tensors, values differing {sum(r[0] for r in res)}/{sum(r[1] for r in res)}, scales differing {sum(r[2] for r in res)}/{sum(r[3] for r in res)}, tensors with any difference {len(bad)}",
     flush=True,
 )
+if bad_scales:
+    sys.exit("BF16 原本と元モデルの Q8_0 の倍率が一致しません: " + ", ".join(bad_scales[:5]))
 if sum(r[0] for r in res) > 1e-4 * sum(r[1] for r in res):
     sys.exit("BF16 原本と元モデルの重みが一致しない: " + ", ".join(bad[:5]))
-head, al, ts = load(base)
-names = {t[0] for t in ts}
-assert set(idx) <= names
 info = b""
 pos = 0
 plan = []
 for n, d, ty, off, sz in ts:
     if n in idx:
-        assert int(np.prod(d)) * 2 == idx[n]["bytes"]
         ty, src, off, sz = 30, os.path.join(dense, n + ".bin"), 0, idx[n]["bytes"]
     else:
         src = base

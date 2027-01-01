@@ -14,7 +14,10 @@ class R:
 
     def need(s, n):
         while s.p + n > len(s.b):
-            s.b += fetch(s.url, len(s.b), len(s.b) + (8 << 20) - 1)
+            b = fetch(s.url, len(s.b), len(s.b) + (8 << 20) - 1)
+            if not b:
+                raise EOFError(f"{s.url}: the GGUF header ends at byte {len(s.b)}, {s.p + n} needed")
+            s.b += b
 
     def take(s, n):
         s.need(n)
