@@ -1,5 +1,5 @@
 ﻿# 自作の NPU プログラムの署名を、この PC に信頼させる / 取り消す。利用者が実行する
-#   登録: tools\htp\trust.ps1        取り消し: tools\htp\trust.ps1 -Remove
+#   登録: powershell -ExecutionPolicy Bypass -File tools\htp\trust.ps1        取り消し: 同じ行の最後に -Remove を足す
 # 普通の PowerShell から流すと、Windows の確認画面 (UAC) を出して、管理者として同じことをする
 # 変えるのは証明書の一覧だけ。起動の設定 (Secure Boot、BitLocker、テスト署名モード) には触らない
 param([switch]$Remove)
@@ -15,7 +15,7 @@ if ($me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     }
 }
 else {
-    $again = @('-NoProfile', '-File', "`"$PSCommandPath`"") + $(if ($Remove) { '-Remove' })
+    $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"") + $(if ($Remove) { '-Remove' })
     # Store 版の PowerShell 7 は管理者として開けないことがあるので、Windows に付いている 5.1 を使う
     Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -Wait -ArgumentList $again
 }

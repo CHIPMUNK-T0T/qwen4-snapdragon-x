@@ -10,7 +10,7 @@ struct ServeOptions {
     int npu_min = 128;   // これより短い入力は CPU のほうが速い (--deep で測る)
     int max_new = 0;   // -n の値。要求に max_tokens が無いときの上限になる。0 なら指定なし (文脈の残り全部)
     int image_max = 1024;   // 画像1枚の最大トークン数。計算はほぼトークン数の2乗で増える
-    int keep_free = 2048;   // PC に必ず空けておくメモリ (MB)
+    int keep_free = 2048;   // PC に空けておくメモリ (MB)。小さい要求 (conversations.cpp の SMALL 以下) は、これを割っても受ける
     std::string effort = "off";
     std::string mmproj;   // 画像用の重み。空なら画像を断る
 };

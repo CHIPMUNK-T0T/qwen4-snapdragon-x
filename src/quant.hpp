@@ -1,4 +1,4 @@
-// 量子化行と量子化済み入力の内積。形式の定義は ggml (Q8_0 / Q4_K / IQ4_NL / BF16) に合わせる。
+// 入力ベクトルの量子化、量子化された行との内積 (照合用の基準)、行の float への復元。形式は ggml (Q8_0 / Q4_K / IQ4_NL / BF16) に合わせる。
 #pragma once
 #include "gguf.hpp"
 #include <arm_neon.h>

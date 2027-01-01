@@ -448,7 +448,7 @@ void Model::hc_mix(const Hc & h, const float * res, float * out, float * inject)
     });
 }
 
-// 直前2トークンまでの並びで表を引き、残差に足す
+// 現在のトークンと直前の最大2トークンから、各ヘッドが参照する表の行を決める。
 void Model::ngram_rows(const int32_t * tok, int pos, const uint8_t ** rows) const {
     int64_t ctx[PLE_NGRAM] = { tok[pos] };
     bool cut = false;

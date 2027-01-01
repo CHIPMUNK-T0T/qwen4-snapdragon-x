@@ -83,7 +83,7 @@ public:
     }
     ~Gguf() { UnmapViewOfFile(base_); }
     Gguf(const Gguf &) = delete;
-    // 形と型が想定どおりのテンソルを返す。違えば例外 (別モデルの読み込みを防ぐ)
+    // 指定した名前のテンソルがない場合や、形が違う場合は例外。型は呼び出し側で確認する。
     const Tensor & get(const std::string & n, int64_t a, int64_t b = 1, int64_t c = 1, int64_t d = 1) const {
         auto it = t_.find(n);
         if (it == t_.end()) throw std::runtime_error("missing tensor " + n);

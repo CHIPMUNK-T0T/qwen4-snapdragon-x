@@ -252,7 +252,8 @@ llama.cpp に対する KLD は「自作カーネル」の「40 層の通し」�
   - `l2fetch` で、共有していない番地を頼むと NPU 側のプログラムが落ちる(`0x8000040d`、その後の呼び出しは `0x200`)。PC と NPU の本体は無事で、次の起動から普通に使える。
 - 実機で動かす条件(2026-12-28 に確認): **Windows の普通の起動の設定だと、NPU のドライバーは自作の証明書の署名を受け付けない。** 証明書を「信頼されたルート」と「信頼された発行元」に登録し、`signtool verify /pa` が通る状態でも、`open: 0x80000406` で断られた。Qualcomm の `libggml-htp-v73.so` は、元の `.cat`(発行元は Microsoft Windows Hardware Compatibility Publisher)なら写しでも開け、自作の鍵で署名した `.cat` に替えると断られるので、原因は `.so` や開き方ではなく署名にある。存在しないファイルでも同じ番号になる。llama.cpp の手順(`docs/backend/snapdragon/windows.md`)もテスト署名モードを求めている。手順:
   1. `bash tools/htp/sign.sh`: この PC だけの鍵を作り、`libq4npu.cat` に署名する(ファイルを作るだけ)。NPU のプログラムを変えるたびに流し直す。
-  2. PowerShell で `tools\htp\trust.ps1`(管理者の確認画面が出る): 証明書を登録する。`-Remove` で取り消せる。
-  3. テスト署名モード(これで動いた。Windows の守りを弱める設定): BitLocker の回復キー(C と D)の控えを確かめ、`manage-bde -protectors -disable C: -RebootCount 0` で一時停止し、Surface の UEFI(音量を上げるキー + 電源)で Secure Boot を切り、`bcdedit /set testsigning on` で再起動し、`manage-bde -protectors -enable C:` で再開する。自作のカーネルを使う間は、ずっとこの設定が要る。戻すときは逆の順。
+  2. PowerShell で `powershell -ExecutionPolicy Bypass -File tools\htp\trust.ps1`(管理者の確認画面が出る): 証明書を登録する。最後に `-Remove` を足すと取り消せる。期限は、鍵を作った日から 1 年。切れたら `-Remove` で取り消し、`build/htp/key/` を消してから、1 と 2 をやり直す。
+  3. テスト署名モード(これで動いた。Windows の守りを弱める設定): BitLocker の回復キー(C と D)の控えを確かめ、`manage-bde -protectors -disable C: -RebootCount 0` で一時停止し、Surface の UEFI(音量を上げるキー + 電源)で Secure Boot を切り、`bcdedit /set testsigning on` で再起動し、`manage-bde -protectors -enable C:` で再開する。自作のカーネルを使う間は、ずっとこの設定が要る。`shutdown /r /fw` はこの PC では使えない(エラー 203)。`-RebootCount 0` で止めた BitLocker は、再起動しても自動では再開しない。
+  4. 元に戻すとき(単純な逆順にしない。BitLocker が有効なまま Secure Boot を変えると、回復キーを求められるおそれがある): 回復キーの控えを確かめる → `manage-bde -protectors -disable C: -RebootCount 0` → `bcdedit /set testsigning off` で再起動 → UEFI で Secure Boot を元の設定に戻す → `manage-bde -protectors -enable C:` と `manage-bde -status C:` で再開を確かめる → `trust.ps1 -Remove` → `build/htp/key/` を消す(取り消しに中の証明書を使うので、先に消さない)。
   - 鍵(`build/htp/key/q4npu.pfx`)を読めるプログラムは、この PC に信頼される署名を作れる。使わなくなったら、証明書を取り消して鍵も消す。
 - NPU 側のプログラムが使う OS の関数は、実機で動いている既存のライブラリか SDK の一覧にあるものだけ(`qurt_thread_exit` だけは SDK の部品が使っていることを根拠にした)。
