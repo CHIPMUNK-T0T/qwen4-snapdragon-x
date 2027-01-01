@@ -1,5 +1,6 @@
 // 引数の解釈と、入力ファイルの読み込み
 #include "cli.hpp"
+#include "htp/layout.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -65,7 +66,7 @@ Options parse_options(int argc, char ** argv) {
         { "--keep-free", Int{ &o.keep_free, 0, 1 << 16 } },
         { "--mmproj", &o.mmproj },
         { "-n", Int{ &o.max_new, 0, CTX } },
-        { "--ctx", Int{ &o.ctx, 1024, CTX } },
+        { "--ctx", Int{ &o.ctx, 1024, LAY_CTX } },
         { "-t", Int{ &o.threads, 1, 64 } },
         { "-tp", Int{ &o.wide, 0, 64 } },
         { "-b", Int{ &o.batch, 0, 4096 } },
@@ -106,6 +107,7 @@ Options parse_options(int argc, char ** argv) {
                 throw std::runtime_error(name + " must be a number from " + std::to_string(n->lo) + " to " + std::to_string(n->hi));
         } else if (auto * s = std::get_if<std::string *>(&k->second)) **s = argv[i + 1];
         else *std::get<Text>(k->second).s = i + 1 < wide_count ? utf8(wide[i + 1]) : argv[i + 1];
+        if (name == "-n" && !tokens && !o.max_new) throw std::runtime_error("-n must be 1 or more");   // 番号の列では、0 で生成しない
         o.have_ask |= name == "-p" || name == "-f";
     }
     LocalFree(wide);
@@ -116,7 +118,7 @@ Options parse_options(int argc, char ** argv) {
     o.images = split(images);
 
     if (!tokens && !o.have_ask && !o.chat && !o.port) throw std::runtime_error("give -p, -f, --chat 1, --serve 8080 or a token file");
-    if (!o.ctx) o.ctx = o.port ? 262144 : 16384;
+    if (!o.ctx) o.ctx = o.chat ? 16384 : LAY_CTX;
     if (o.port && (tokens || o.have_ask || o.chat)) throw std::runtime_error("--serve takes no -p, -f, --chat or token file");
     if (tokens && (o.have_ask || o.chat)) throw std::runtime_error("a token file takes no -p, -f or --chat");
     if (!o.batch && (o.chat || o.check)) throw std::runtime_error("-b 0 cannot be used with --chat or --check");

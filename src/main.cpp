@@ -1,5 +1,5 @@
 // 文章で使う: qwen4 <model.gguf> -p "質問" | -f 質問.txt | --chat 1
-//   [-n 最大生成数] [--think off|low|high|xhigh (既定 off)] [--system "指示"] [--npu off (NPU を使わない)] [--ctx 対話の最大トークン数]
+//   [-n 最大生成数] [--think off|low|high|xhigh (既定 off)] [--system "指示"] [--npu off (NPU を使わない)] [--ctx 入力と返答を合わせた最大トークン数]
 //   [--image a.png,b.jpg] [--image-max 1枚の最大トークン数] [--mmproj mmproj.gguf]
 // API として使う: qwen4 <model.gguf> --serve 8080 [--ctx 1会話の最大トークン数 (既定 262144)] [-n 返答の上限] [--think 既定の強さ] [--keep-free 空けておくメモリ MB (既定 2048)]。src/server.cpp
 // 番号の列で使う: qwen4 <model.gguf> <tokens.txt> [-n 生成数]。<|image_pad|> 1個が、--image の画像1枚になる
@@ -35,18 +35,25 @@ State Session::state(int more) const {
     s.images = images;
     return s;
 }
-void Session::read_npu(State & s, const int * add, int count) {
+bool Session::read_npu(State & s, const int * add, int count) {
     auto t = Clock::now();
     std::vector<float> hidden;
     const int from = s.pos;
-    m.read_npu(s, *npu, add, count, o.draft ? &hidden : nullptr);
+    try {
+        m.read_npu(s, *npu, add, count, o.draft ? &hidden : nullptr);
+    } catch (const std::exception & e) {
+        if (o.npu_must) throw;
+        fprintf(stderr, "NPU failed (%s), reading on the CPU\n", e.what());
+        return false;
+    }
     fprintf(stderr, "NPU prefill %d tokens after %d, %.1f tok/s (computing %.3f s, waking up %.3f s)\n", count, from, count / seconds(t), npu->pass_s,
         npu->begin_s);
-    if (!o.draft) return;
+    if (!o.draft) return true;
     t = Clock::now();
     m.warm_mtp(s, hidden.data(), (int) (hidden.size() / HCD));
     fprintf(stderr, "mtp cache %.3f s\n", seconds(t));
     m.prof.reset();
+    return true;
 }
 
 void Session::read(State & s, const int * add, int count) {
@@ -55,8 +62,7 @@ void Session::read(State & s, const int * add, int count) {
         const Run r = next_run(s.images, s.pos, end);
         const int n = r.to - s.pos;
         const int * t = add + (s.pos - from);
-        if (npu && !r.image && n >= o.npu_min) read_npu(s, t, n);
-        else m.prefill(s, t, n, 128, false);
+        if (!npu || r.image || n < o.npu_min || !read_npu(s, t, n)) m.prefill(s, t, n, 128, false);
     }
 }
 
@@ -130,10 +136,16 @@ static int serve(Session & s, const Tokenizer & t) {
 static bool read_line(std::string & line) {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (DWORD mode; GetConsoleMode(h, &mode)) {
+        // 長い行は分割して届く。サロゲートペアを分けないよう、行全体を UTF-8 に変換する。
+        std::wstring input;
         wchar_t b[8192];
-        DWORD k = 0;
-        if (!ReadConsoleW(h, b, 8192, &k, nullptr)) return false;
-        line = utf8(b, (int) k);
+        do {
+            DWORD k = 0;
+            if (!ReadConsoleW(h, b, 8192, &k, nullptr)) throw std::runtime_error("cannot read console input");
+            if (!k) break;
+            input.append(b, k);
+        } while ((mode & ENABLE_LINE_INPUT) && input.back() != L'\n');
+        line = utf8(input.data(), (int) input.size());
     } else if (!std::getline(std::cin, line)) return false;
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
     return !line.empty();
@@ -161,7 +173,7 @@ static int chat(Session & s, const Tokenizer & t, const ChatFormat & f) {
         const int n = (int) in.size(), room = o.ctx - st.pos - n - SPEC_MAX;
         if (room < 1) {
             fprintf(stderr, "context is full\n");
-            break;
+            return 1;
         }
         auto t0 = Clock::now();
         int done = 0;
@@ -210,7 +222,8 @@ static int run(Session & s, const Tokenizer * tk) {
     const Options & o = s.o;
     const std::vector<int> & tok = s.tok;
     const int n = (int) tok.size();
-    State st = s.state(o.n_gen + 1 + SPEC_MAX);
+    const int n_gen = tk ? std::min(o.n_gen, o.ctx - n - SPEC_MAX) : o.n_gen;   // 文章では --ctx に収める。1 以上 (start で確かめた)
+    State st = s.state(tk ? std::min(n_gen + 1 + SPEC_MAX, o.ctx - n) : n_gen + 1 + SPEC_MAX);
     FILE * dump = nullptr;
     if (!o.dump.empty()) {
         dump = fopen(o.dump.c_str(), "wb");
@@ -240,7 +253,7 @@ static int run(Session & s, const Tokenizer * tk) {
     Utf8Stream u;
     Model::SpecStats ss;
     s.m.generate(
-        st, logits, o.n_gen, o.draft,
+        st, logits, n_gen, o.draft,
         [&](int x) {
             if (tk && is_end(x)) return false;   // 番号の列で使うときは、終了の印でも止めない
             shown++;
@@ -292,6 +305,9 @@ static int start(Options o) {
     fill_defaults(o, tok.size() >= 4096);
     std::vector<Image> images = load_images(o, tok);
     if (!o.image_dump.empty()) dump_images(o.image_dump, tok, images);
+    if (const size_t most = (size_t) (o.ctx - SPEC_MAX - 1); tk && tok.size() > most)   // 返答が 1 トークンは入るように
+        throw std::runtime_error(
+            "the prompt has " + std::to_string(tok.size()) + " tokens, more than the " + std::to_string(most) + " that fit in --ctx " + std::to_string(o.ctx));
 
     std::unique_ptr<Npu> npu;
     if (!o.npu_dir.empty() && o.kv != 8) fprintf(stderr, "the NPU needs the 8bit KV, reading on the CPU\n");

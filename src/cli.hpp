@@ -45,7 +45,7 @@ struct Session {
     State state(int more) const;   // 入力と、その後の more トークンが入る状態
     // 会話の続きの count トークンを読む。長い文章は NPU、画像と短い文章は CPU で計算する
     void read(State & s, const int * add, int count);
-    void read_npu(State & s, const int * add, int count);   // 文章だけ。先読み層のキャッシュも作る
+    bool read_npu(State & s, const int * add, int count);   // 文章だけ。先読み層のキャッシュも作る。失敗したら false で、s は変わらない
 };
 // 途中結果のファイルの、行列1つ分の見出し。後ろに float を rows * cols 個書く。llama.cpp 側の tools/ref/dump_ref.cpp と同じ形式で、tools/dump.py で読む
 void write_tensor_head(FILE * f, const std::string & name, int cols, int rows);
